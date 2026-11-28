@@ -744,19 +744,29 @@ function splitLZ77Blocks(symLitLen, symDist, numSyms, maxBlocks = 28, initialSpl
   if (numSyms < 160) return [0, numSyms];
   const splits = initialSplits !== null ? initialSplits.slice() : [0, numSyms];
   const done = new Set();
+  const cache = new Map();
+  // Evaluate an interval once: gain = wholeCost - bestSplitCost (-1 when the split fails the accept test).
+  function evalInterval(l, r) {
+    const { pos, cost, wholeCost } = findBestSplitPoint(symLitLen, symDist, l, r);
+    const gain = wholeCost - cost;
+    if (cost < wholeCost - 20 && pos > l + 40 && pos < r - 40) return { pos, gain };
+    return { pos, gain: -1 };
+  }
   while (splits.length - 1 < maxBlocks) {
-    let bestIdx = -1, bestLen = 0;
+    let bestIdx = -1, bestGain = -Infinity;
     for (let i = 0; i < splits.length - 1; i++) {
       const l = splits[i], r = splits[i + 1];
       if (done.has(l) || r - l < 160) continue;
-      if (r - l > bestLen) { bestLen = r - l; bestIdx = i; }
+      let c = cache.get(l);
+      if (c === undefined) { c = evalInterval(l, r); cache.set(l, c); }
+      if (c.gain < 0) { done.add(l); cache.delete(l); continue; }
+      if (c.gain > bestGain) { bestGain = c.gain; bestIdx = i; }
     }
     if (bestIdx === -1) break;
-    const l = splits[bestIdx], r = splits[bestIdx + 1];
-    const { pos, cost, wholeCost } = findBestSplitPoint(symLitLen, symDist, l, r);
-    if (cost < wholeCost - 20 && pos > l + 40 && pos < r - 40) {
-      splits.splice(bestIdx + 1, 0, pos);
-    } else done.add(l);
+    const l = splits[bestIdx];
+    const c = cache.get(l);
+    splits.splice(bestIdx + 1, 0, c.pos);
+    cache.delete(l);
   }
   return splits;
 }
@@ -1473,11 +1483,128 @@ function makeBlockFromSyms(subLL, subD) {
   };
 }
 
+function findEmbedded2Cut(symLitLen, symDist, l, r) {
+  const len = r - l;
+  if (len < 600) return null;
+  const K = 16;
+  const pts = new Int32Array(K + 1);
+  for (let i = 0; i <= K; i++) pts[i] = l + Math.floor((i * len) / K);
+  const bps = new Float64Array(K);
+  const litR = new Float64Array(K);
+  for (let i = 0; i < K; i++) {
+    let bytes = 0, lits = 0;
+    const p0 = pts[i], p1 = pts[i + 1];
+    for (let k = p0; k < p1; k++) {
+      const v = symLitLen[k];
+      if (v < 256) { bytes++; lits++; } else bytes += v - 256;
+    }
+    const cnt = Math.max(1, p1 - p0);
+    bps[i] = bytes / cnt;
+    litR[i] = lits / cnt;
+  }
+  let bestPair = null, bestGain = 80;
+  const whole = estimateLZ77RangeBits(symLitLen, symDist, l, r);
+  for (let i = 1; i < K - 1; i++) {
+    const dev = Math.abs(Math.log2((bps[i] + 0.5) / (bps[i - 1] + 0.5))) + Math.abs(litR[i] - litR[i - 1]) * 2;
+    if (dev < 0.35) continue;
+    for (let w = 1; w <= 4 && i + w < K; w++) {
+      const p1 = pts[i], p2 = pts[i + w];
+      if (p1 - l < 60 || p2 - p1 < 60 || r - p2 < 60) continue;
+      const c = estimateLZ77RangeBits(symLitLen, symDist, l, p1) +
+                estimateLZ77RangeBits(symLitLen, symDist, p1, p2) +
+                estimateLZ77RangeBits(symLitLen, symDist, p2, r);
+      const g = whole - c;
+      if (g > bestGain) { bestGain = g; bestPair = [p1, p2]; }
+    }
+  }
+  return bestPair;
+}
+
+function refineAdjacentBoundary(a, b) {
+  if (a.type === 0 || b.type === 0 || a.count < 40 || b.count < 40) return null;
+  const totalCnt = a.count + b.count;
+  const combLL = new Uint16Array(totalCnt);
+  combLL.set(a.litLen.subarray(0, a.count), 0);
+  combLL.set(b.litLen.subarray(0, b.count), a.count);
+  const combD = new Uint16Array(totalCnt);
+  combD.set(a.dist.subarray(0, a.count), 0);
+  combD.set(b.dist.subarray(0, b.count), a.count);
+
+  const lLL = new Int32Array(286), lD = new Int32Array(30);
+  const rLL = new Int32Array(286), rD = new Int32Array(30);
+  let lEx = 0, rEx = 0;
+  for (let k = 0; k < a.count; k++) {
+    const v = combLL[k];
+    if (v < 256) lLL[v]++;
+    else { const l = v - 256, d = combD[k]; lLL[LEN_TO_SYM[l]]++; lD[DIST_TO_SYM[d]]++; lEx += LEN_TO_EXTRA[l] + DIST_TO_EXTRA[d]; }
+  }
+  for (let k = a.count; k < totalCnt; k++) {
+    const v = combLL[k];
+    if (v < 256) rLL[v]++;
+    else { const l = v - 256, d = combD[k]; rLL[LEN_TO_SYM[l]]++; rD[DIST_TO_SYM[d]]++; rEx += LEN_TO_EXTRA[l] + DIST_TO_EXTRA[d]; }
+  }
+
+  let curP = a.count;
+  const evalCur = () => {
+    lLL[256] = 1; rLL[256] = 1;
+    const cL = Math.min(calcBlockDynamicBits(lLL, lD, lEx, null, null, false), calcBlockFixedBits(lLL, lD, lEx));
+    const cR = Math.min(calcBlockDynamicBits(rLL, rD, rEx, null, null, false), calcBlockFixedBits(rLL, rD, rEx));
+    lLL[256] = 0; rLL[256] = 0;
+    return cL + cR;
+  };
+  let bestP = curP;
+  let bestC = evalCur();
+
+  function moveTo(target) {
+    while (curP < target) {
+      const v = combLL[curP];
+      if (v < 256) { lLL[v]++; rLL[v]--; }
+      else {
+        const l = v - 256, d = combD[curP];
+        const ls = LEN_TO_SYM[l], ds = DIST_TO_SYM[d], eb = LEN_TO_EXTRA[l] + DIST_TO_EXTRA[d];
+        lLL[ls]++; rLL[ls]--; lD[ds]++; rD[ds]--; lEx += eb; rEx -= eb;
+      }
+      curP++;
+    }
+    while (curP > target) {
+      curP--;
+      const v = combLL[curP];
+      if (v < 256) { lLL[v]--; rLL[v]++; }
+      else {
+        const l = v - 256, d = combD[curP];
+        const ls = LEN_TO_SYM[l], ds = DIST_TO_SYM[d], eb = LEN_TO_EXTRA[l] + DIST_TO_EXTRA[d];
+        lLL[ls]--; rLL[ls]++; lD[ds]--; rD[ds]++; lEx -= eb; rEx += eb;
+      }
+    }
+  }
+
+  const steps = [256, 64, 16, 4, 1];
+  for (let si = 0; si < steps.length; si++) {
+    const step = steps[si];
+    for (let dir = -1; dir <= 1; dir += 2) {
+      for (let tries = 0; tries < 4; tries++) {
+        const cand = bestP + dir * step;
+        if (cand < 32 || cand > totalCnt - 32) break;
+        moveTo(cand);
+        const c = evalCur();
+        if (c < bestC) { bestC = c; bestP = cand; }
+        else break;
+      }
+    }
+  }
+  if (bestP === a.count) return null;
+  const na = makeBlockFromSyms(combLL.subarray(0, bestP), combD.subarray(0, bestP));
+  const nb = makeBlockFromSyms(combLL.subarray(bestP, totalCnt), combD.subarray(bestP, totalCnt));
+  if (na.bits + nb.bits < a.bits + b.bits) return [na, nb];
+  return null;
+}
+
 function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, seedByteSplits) {
   const lazy = fastLazyLZ77(data, bpp, 48);
 
   let initSymSplits = null;
-  if (seedByteSplits !== null && seedByteSplits.length > 0 && seedByteSplits.length <= 12) {
+  const maxSeeds = Math.floor(maxBlocks * 0.75);
+  if (seedByteSplits !== null && seedByteSplits.length > 0 && seedByteSplits.length <= maxSeeds) {
     const ss = [0];
     let si = 0;
     for (let k = 0; k < seedByteSplits.length; k++) {
@@ -1490,6 +1617,21 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
   }
 
   const symSplits = splitLZ77Blocks(lazy.symLitLen, lazy.symDist, lazy.numSyms, maxBlocks, initSymSplits);
+  // Embedded-band 2-cut isolation on any remaining large intervals (handles [A | B | A] gallery/UI bands)
+  let added2Cut = true;
+  while (added2Cut && symSplits.length - 1 + 2 <= maxBlocks) {
+    added2Cut = false;
+    for (let i = 0; i < symSplits.length - 1; i++) {
+      const l = symSplits[i], r = symSplits[i + 1];
+      if (r - l < 2000) continue;
+      const pair = findEmbedded2Cut(lazy.symLitLen, lazy.symDist, l, r);
+      if (pair !== null) {
+        symSplits.splice(i + 1, 0, pair[0], pair[1]);
+        added2Cut = true;
+        break;
+      }
+    }
+  }
 
   const blocksSpec = [];
   for (let i = 0; i < symSplits.length - 1; i++) {
@@ -1530,7 +1672,11 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
     const blk = runOptimalDP(data, sp.bStart, 0, B, bpp, rowBytes, numIters, sp.initLL, sp.initD, cache);
 
     if (blk.type !== 0 && blk.count >= 300) {
-      const subSplits = splitLZ77Blocks(blk.litLen, blk.dist, blk.count, 5, null);
+      let subSplits = splitLZ77Blocks(blk.litLen, blk.dist, blk.count, 6, null);
+      if (subSplits.length === 2 && blk.count >= 1200) {
+        const pair = findEmbedded2Cut(blk.litLen, blk.dist, 0, blk.count);
+        if (pair !== null) subSplits = splitLZ77Blocks(blk.litLen, blk.dist, blk.count, 6, [0, pair[0], pair[1], blk.count]);
+      }
       if (subSplits.length > 2) {
         const origBits = estimateLZ77RangeBits(blk.litLen, blk.dist, 0, blk.count);
         let splitSum = 0;
@@ -1560,7 +1706,7 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
               else { subLL[LEN_TO_SYM[v - 256]]++; subD[DIST_TO_SYM[blk.dist[k]]]++; }
             }
             subLL[256] = 1;
-            const reBlk = runOptimalDP(data, sp.bStart, bOff, bLen, bpp, rowBytes, 3, subLL, subD, cache);
+            const reBlk = runOptimalDP(data, sp.bStart, bOff, bLen, bpp, rowBytes, 5, subLL, subD, cache);
             const rawSub = makeBlockFromSyms(blk.litLen.subarray(sl, sr), blk.dist.subarray(sl, sr));
             const chosenSub = reBlk.bits <= rawSub.bits ? reBlk : rawSub;
             subBlks.push(chosenSub);
@@ -1574,6 +1720,18 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
       }
     }
     outBlocks.push(blk);
+  }
+
+  // Monotonic post-DP exact boundary shifting between adjacent blocks
+  if (outBlocks.length > 1) {
+    for (let pass = 0; pass < 2; pass++) {
+      let moved = false;
+      for (let i = 0; i < outBlocks.length - 1; i++) {
+        const res = refineAdjacentBoundary(outBlocks[i], outBlocks[i + 1]);
+        if (res !== null) { outBlocks[i] = res[0]; outBlocks[i + 1] = res[1]; moved = true; }
+      }
+      if (!moved) break;
+    }
   }
 
   // Exact adjacent-block merge using true RLE-optimized block bit counts!
@@ -1924,7 +2082,7 @@ function refineStripBands(all5, height, rowBytes, raw, filters, stripH, strat) {
 
   function snapBoundaries() {
     const bands = getBands();
-    if (bands.length <= 1 || bands.length > 14) return;
+    if (bands.length <= 1 || bands.length > 36) return;
     for (let b = 0; b < bands.length - 1; b++) {
       const A = bands[b], B = bands[b + 1];
       const fA = A.f, fB = B.f, y = A.y1;
@@ -1974,7 +2132,7 @@ function refineStripBands(all5, height, rowBytes, raw, filters, stripH, strat) {
   snapBoundaries();
 
   const bands = getBands();
-  if (bands.length > 1 && bands.length <= 14) {
+  if (bands.length > 1 && bands.length <= 36) {
     let changed = false;
     for (let b = 0; b < bands.length; b++) {
       const B = bands[b];
@@ -2002,7 +2160,88 @@ function refineStripBands(all5, height, rowBytes, raw, filters, stripH, strat) {
   return raw;
 }
 
-function extractFilterBandSplits(raw, height, rowBytes) {
+const RES_BIN16 = new Uint8Array(256);
+for (let v = 0; v < 256; v++) {
+  const s = v < 128 ? v : v - 256;
+  let b;
+  if (s === 0) b = 0;
+  else if (s === 1) b = 1;
+  else if (s === -1) b = 2;
+  else if (s === 2) b = 3;
+  else if (s === -2) b = 4;
+  else if (s > 0 && s <= 4) b = 5;
+  else if (s < 0 && s >= -4) b = 6;
+  else if (s > 0 && s <= 8) b = 7;
+  else if (s < 0 && s >= -8) b = 8;
+  else if (s > 0 && s <= 16) b = 9;
+  else if (s < 0 && s >= -16) b = 10;
+  else if (s > 0 && s <= 32) b = 11;
+  else if (s < 0 && s >= -32) b = 12;
+  else if (s > 0 && s <= 64) b = 13;
+  else if (s < 0 && s >= -64) b = 14;
+  else b = 15;
+  RES_BIN16[v] = b;
+}
+
+function extractContentTransitionSplits(raw, height, rowBytes) {
+  if (height < 24) return [];
+  const stride = rowBytes - 1;
+  // Prefix sums of 16-bin signed residual histograms per row
+  const pref = new Int32Array((height + 1) * 16);
+  for (let y = 0; y < height; y++) {
+    const pPrev = y * 16;
+    const pCur = (y + 1) * 16;
+    for (let b = 0; b < 16; b++) pref[pCur + b] = pref[pPrev + b];
+    const off = y * rowBytes + 1;
+    const end = off + stride;
+    for (let i = off; i < end; i++) pref[pCur + RES_BIN16[raw[i]]]++;
+  }
+  const win = 8;
+  const invNorm = 1 / (win * stride);
+  const D = new Float64Array(height);
+  let sumD = 0, sumD2 = 0, cntD = 0;
+  for (let y = win; y <= height - win; y++) {
+    const pA = (y - win) * 16;
+    const pM = y * 16;
+    const pB = (y + win) * 16;
+    let l1 = 0;
+    for (let b = 0; b < 16; b++) {
+      const left = pref[pM + b] - pref[pA + b];
+      const right = pref[pB + b] - pref[pM + b];
+      const diff = left - right;
+      l1 += diff < 0 ? -diff : diff;
+    }
+    const val = l1 * invNorm;
+    D[y] = val;
+    sumD += val;
+    sumD2 += val * val;
+    cntD++;
+  }
+  if (cntD === 0) return [];
+  const meanD = sumD / cntD;
+  const varD = Math.max(0, sumD2 / cntD - meanD * meanD);
+  const thresh = Math.max(0.04, meanD + 1.5 * Math.sqrt(varD));
+
+  const peaks = [];
+  for (let y = win; y <= height - win; y++) {
+    const v = D[y];
+    if (v <= thresh) continue;
+    let isPeak = true;
+    const lo = Math.max(win, y - 12);
+    const hi = Math.min(height - win, y + 12);
+    for (let k = lo; k <= hi; k++) {
+      if (k !== y && (D[k] > v || (D[k] === v && k < y))) { isPeak = false; break; }
+    }
+    if (isPeak) peaks.push({ y, v });
+  }
+  peaks.sort((a, b) => b.v - a.v || a.y - b.y);
+  const out = [];
+  const lim = Math.min(16, peaks.length);
+  for (let i = 0; i < lim; i++) out.push(peaks[i].y * rowBytes);
+  return out;
+}
+
+function extractFilterBandSplits(raw, height, rowBytes, bpp) {
   const bands = [];
   let y = 0;
   while (y < height) {
@@ -2012,14 +2251,40 @@ function extractFilterBandSplits(raw, height, rowBytes) {
     bands.push({ y0: y, y1, f });
     y = y1;
   }
-  if (bands.length <= 1 || bands.length > 14) return null;
+  if (bands.length <= 1) return [];
+  const minBand = bpp === 1 ? 10 : 8;
   const splits = [];
-  for (let i = 1; i < bands.length; i++) {
-    if (bands[i].y1 - bands[i].y0 >= 12 || bands[i - 1].y1 - bands[i - 1].y0 >= 12) {
-      splits.push(bands[i].y0 * rowBytes);
+  if (bands.length <= 36) {
+    for (let i = 1; i < bands.length; i++) {
+      if (bands[i].y1 - bands[i].y0 >= minBand || bands[i - 1].y1 - bands[i - 1].y0 >= minBand) {
+        splits.push(bands[i].y0 * rowBytes);
+      }
+    }
+  } else {
+    // For fine per-row filtered images (e.g., row-brute), still emit boundaries of substantial homogeneous bands
+    for (let i = 1; i < bands.length; i++) {
+      if (bands[i].y1 - bands[i].y0 >= minBand && bands[i - 1].y1 - bands[i - 1].y0 >= minBand) {
+        splits.push(bands[i].y0 * rowBytes);
+      }
     }
   }
-  return splits.length > 0 ? splits : null;
+  return splits;
+}
+
+function extractDualSeedSplits(raw, height, rowBytes, bpp, extraSeeds = null) {
+  const a = extractFilterBandSplits(raw, height, rowBytes, bpp);
+  const b = extractContentTransitionSplits(raw, height, rowBytes);
+  const all = extraSeeds !== null && extraSeeds.length > 0 ? a.concat(b, extraSeeds) : a.concat(b);
+  if (all.length === 0) return null;
+  all.sort((x, y) => x - y);
+  const minGap = 6 * rowBytes;
+  const merged = [];
+  for (let i = 0; i < all.length; i++) {
+    const pos = all[i];
+    if (pos < minGap || pos > (height - 6) * rowBytes) continue;
+    if (merged.length === 0 || pos - merged[merged.length - 1] >= minGap) merged.push(pos);
+  }
+  return merged.length > 0 ? merged : null;
 }
 
 // ============================================================================
@@ -2165,25 +2430,29 @@ function compressImage(rgba, width, height) {
   // Score-leverage deterministic per-image Zopfli budget: max precision on high-leverage small images, fast on huge photos
   const bpp = best.form.bpp;
   const zSize = bestZStream.length;
+  const colourType = best.form.colourType;
   let numIters, maxChain, maxBlocks;
   if (bpp === 1) {
-    if (zSize < 50000) { numIters = 12; maxChain = 320; maxBlocks = 30; }
-    else { numIters = 11; maxChain = 288; maxBlocks = 30; }
+    if (zSize < 50000) { numIters = 12; maxChain = 320; }
+    else { numIters = 11; maxChain = 288; }
+    if (colourType === 3) maxBlocks = zSize < 30000 ? 40 : 44;
+    else maxBlocks = zSize < 50000 ? 44 : 48;
   } else if (bpp === 2) {
-    numIters = 9; maxChain = 192; maxBlocks = 28;
+    numIters = 9; maxChain = 192; maxBlocks = 40;
   } else if (bpp === 3) {
-    if (zSize > 320000) { numIters = 6; maxChain = 72; maxBlocks = 18; }
-    else if (zSize > 200000) { numIters = 7; maxChain = 112; maxBlocks = 22; }
-    else if (zSize > 80000) { numIters = 8; maxChain = 160; maxBlocks = 26; }
-    else { numIters = 9; maxChain = 192; maxBlocks = 28; }
+    if (zSize > 320000) { numIters = 6; maxChain = 72; maxBlocks = 30; }
+    else if (zSize > 200000) { numIters = 7; maxChain = 112; maxBlocks = 36; }
+    else if (zSize > 80000) { numIters = 8; maxChain = 160; maxBlocks = 44; }
+    else { numIters = 9; maxChain = 192; maxBlocks = 44; }
   } else {
-    if (zSize > 220000) { numIters = 6; maxChain = 72; maxBlocks = 18; }
-    else if (zSize > 80000) { numIters = 8; maxChain = 128; maxBlocks = 26; }
-    else { numIters = 9; maxChain = 144; maxBlocks = 28; }
+    if (zSize > 220000) { numIters = 6; maxChain = 72; maxBlocks = 32; }
+    else if (zSize > 80000) { numIters = 8; maxChain = 128; maxBlocks = 44; }
+    else { numIters = 9; maxChain = 144; maxBlocks = 44; }
   }
 
   const rowBytes = width * bpp + 1;
-  const seedSplits = extractFilterBandSplits(best.raw, height, rowBytes);
+  const fSeeds = extractFilterBandSplits(best.raw, height, rowBytes, bpp);
+  const seedSplits = fSeeds.length > 0 ? fSeeds : null;
   const zopStream = zopfliDeflateZlib(best.raw, bpp, rowBytes, numIters, maxChain, maxBlocks, seedSplits);
 
   const finalStream = zopStream.length < bestZStream.length ? zopStream : bestZStream;
