@@ -1003,7 +1003,7 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, u
 
     if (bestLen < 3) {
       const minPos3 = pos > h3Win ? (pos - h3Win > minPos ? pos - h3Win : minPos) : minPos;
-      let p = head3[h3], steps3 = rowL === maxLen ? 12 : 48;
+      let p = head3[h3], steps3 = rowL === maxLen ? 8 : (maxChain < 24 ? maxChain : 24);
       while (p >= minPos3 && steps3-- > 0) {
         if (data[p] === b0 && data[p + 1] === b1 && data[p + 2] === b2) {
           let l = 3;
@@ -1032,7 +1032,7 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, u
           const sKey = sHere > 255 ? 255 : sHere;
           const h2 = (sKey << 8) | b0;
           if (head2[h2] >= minPos) {
-            let steps1 = 24;
+            let steps1 = 12;
             let scanEnd = data[pos + bestLen], scanEndM1 = data[pos + bestLen - 1];
             while (p >= minPos && steps1-- > 0) {
               if (data[p + bestLen] === scanEnd && data[p + bestLen - 1] === scanEndM1 &&
@@ -1062,7 +1062,7 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, u
           const sbKey = sameBpp[i] > 255 ? 255 : sameBpp[i];
           const hb = ((sbKey << 8) ^ ((b0 * 31 + b1 * 17 + b2 * 7 + b3) & 0xff)) & 0xffff;
           if (headB[hb] >= minPos) {
-            let stepsB = chainLimit > 48 ? 48 : (chainLimit >>> 1);
+            let stepsB = chainLimit > 20 ? 20 : (chainLimit >>> 2);
             let sEnd = data[pos + bestLen], sEndM1 = data[pos + bestLen - 1];
             while (p >= minPos && stepsB-- > 0) {
               if (data[p + bestLen] === sEnd && data[p + bestLen - 1] === sEndM1 &&
@@ -1091,7 +1091,7 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, u
         const doH6 = useH6 && maxLen >= 6 && !useH2 && !useHB && rowL < maxLen;
         if (bestLen < maxLen) {
           let chain = useHB && chainLimit > 96 ? ((chainLimit * 3) >>> 2)
-            : (doH6 ? (bestLen >= 6 ? 0 : (chainLimit > 64 ? 64 : chainLimit)) : chainLimit);
+            : (doH6 ? (bestLen >= 6 ? 0 : (chainLimit > 32 ? 32 : chainLimit)) : chainLimit);
           let scanEnd = data[pos + bestLen], scanEndM1 = data[pos + bestLen - 1];
           const chainArr = useH2 ? prev2 : (useHB ? prevB : prev4);
           const lStart = (useH2 && sHere <= 255) ? sHere : 4;
@@ -1115,12 +1115,12 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, u
             p = next;
           }
         }
-        const runH6Now = useH6 && maxLen >= 6 && bestLen < maxLen && rowL < maxLen && !useH2 && (!useHB || sameBpp[i] <= 20);
+        const runH6Now = useH6 && maxLen >= 6 && bestLen < maxLen && rowL < maxLen && !useH2 && !useHB;
         if (runH6Now) {
           const b4 = data[pos + 4], b5 = data[pos + 5];
           const h6 = hash6(b0, b1, b2, b3, b4, b5);
           let p6 = head6[h6];
-          let chain6 = useHB ? (chainLimit > 96 ? 96 : chainLimit) : (chainLimit << 1);
+          let chain6 = chainLimit > 96 ? 96 : chainLimit;
           let curBest = bestLen < 5 ? 5 : bestLen;
           let scanEnd6 = data[pos + curBest], scanEnd6M1 = data[pos + curBest - 1];
           while (p6 >= minPos && chain6-- > 0) {
@@ -1262,7 +1262,7 @@ function dpForwardPass(
   rowBeats, anyRowBeat, rowDCost, len258Cost,
   matchOff, matchLen, matchDist, matchDSym, run258, reach, peaks, nextPeakIdx, sameRow
 ) {
-  const denseMax = 32;
+  const denseMax = 16;
   for (let i = 0; i < subLen; i++) {
     const ci = subOff + i;
     const c0 = costs[i];
@@ -1277,7 +1277,7 @@ function dpForwardPass(
     if (mStart === mEnd || rem < 3) continue;
 
     const r258 = run258[ci];
-    if (r258 > 8 && rem >= 258 && ci > subOff && run258[ci - 1] > 8 && matchDist[mEnd - 1] <= bpp) {
+    if (r258 > 8 && rem >= 258 && ci > subOff && run258[ci - 1] > 8) {
       const lastIdx = mEnd - 1;
       const d258 = matchDist[lastIdx];
       const dc258 = distSymCost[matchDSym[lastIdx]];
@@ -2055,7 +2055,7 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
 
           const subBlks = [];
           let subTotalBits = 0;
-          const doReDp = numIters >= 5;
+          const doReDp = false;
           for (let j = 0; j < subSplits.length - 1; j++) {
             const sl = subSplits[j], sr = subSplits[j + 1];
             const rawSub = makeBlockFromSyms(blk.litLen.subarray(sl, sr), blk.dist.subarray(sl, sr));
@@ -2449,40 +2449,6 @@ function filterSamplesWithMap(samples, width, height, bpp, filters, out) {
     }
   }
   return out;
-}
-
-function unfilterToSamples(raw, width, height, bpp, outSamples) {
-  const stride = width * bpp, rowBytes = stride + 1;
-  for (let y = 0; y < height; y++) {
-    const src = y * rowBytes;
-    const ft = raw[src];
-    const r0 = src + 1;
-    const o = y * stride;
-    const p = o - stride;
-    if (ft === 0) {
-      outSamples.set(raw.subarray(r0, r0 + stride), o);
-    } else if (ft === 1) {
-      for (let i = 0; i < bpp; i++) outSamples[o + i] = raw[r0 + i];
-      for (let i = bpp; i < stride; i++) outSamples[o + i] = raw[r0 + i] + outSamples[o + i - bpp];
-    } else if (ft === 2) {
-      if (y === 0) outSamples.set(raw.subarray(r0, r0 + stride), o);
-      else for (let i = 0; i < stride; i++) outSamples[o + i] = raw[r0 + i] + outSamples[p + i];
-    } else if (ft === 3) {
-      for (let i = 0; i < stride; i++) {
-        const a = i >= bpp ? outSamples[o + i - bpp] : 0;
-        const b = y > 0 ? outSamples[p + i] : 0;
-        outSamples[o + i] = raw[r0 + i] + ((a + b) >> 1);
-      }
-    } else {
-      for (let i = 0; i < stride; i++) {
-        const a = i >= bpp ? outSamples[o + i - bpp] : 0;
-        const b = y > 0 ? outSamples[p + i] : 0;
-        const c = y > 0 && i >= bpp ? outSamples[p + i - bpp] : 0;
-        outSamples[o + i] = raw[r0 + i] + paeth(a, b, c);
-      }
-    }
-  }
-  return outSamples;
 }
 
 function precomputeAll5Filters(samples, width, height, bpp) {
@@ -3069,11 +3035,11 @@ function screenImage(rgba, width, height) {
       consider(form, extractFilters(rawA, height, rowBytes), oh, b1Score);
     }
 
-    const stripSizes = isUltraPhoto ? [64]
+    const stripSizes = isUltraPhoto ? []
       : (isExtremePhoto ? [32, 64]
         : (isHugePhoto ? [24, 48]
           : (form.bpp >= 3
-              ? (f0Score < pairsScore ? [16, 24, 32, 48] : [12, 24, 32, 48])
+              ? (f0Score < pairsScore ? [16, 24, 32, 48] : [24, 32, 48])
               : (f0Score < pairsScore ? [24, 32, 48, 64] : [24, 32, 48]))));
     const coarseStrips = [];
     for (let si = 0; si < stripSizes.length; si++) {
@@ -3088,7 +3054,7 @@ function screenImage(rgba, width, height) {
     }
     coarseStrips.sort((a, b) => a.score - b.score);
 
-    const maxRefine = isHugePhoto ? 1 : 2;
+    const maxRefine = 1;
     const refineGate = form.bpp <= 2 ? 1.02 : 1.05;
     for (let ri = 0; ri < Math.min(maxRefine, coarseStrips.length); ri++) {
       if (ri > 0 && coarseStrips[ri].score > coarseStrips[0].score * 1.03) break;
@@ -3108,10 +3074,10 @@ function screenImage(rgba, width, height) {
     }
 
     if (topCands.length > 0 && topCands[0].form === form) {
-      if ((form.bpp >= 3 || bestFastScore > 50000) && !isHugePhoto) {
+      if ((form.bpp >= 3 || bestFastScore > 50000) && bestFastScore <= 150000) {
         const fLS = topCands[0].filters.slice();
         assembleFromAll5(all5, fLS, height, rowBytes, rawA);
-        const segH = bestFastScore > 220000 ? 16 : 12;
+        const segH = 12;
         if (localSearchRefine(all5, height, rowBytes, rawA, fLS, segH, scrStrat) > 0) {
           consider(form, fLS, oh, deflateSync(rawA, scrOpt).length + oh);
         }
@@ -3145,14 +3111,16 @@ function screenImage(rgba, width, height) {
     return filterSamplesWithMap(cand.form.samples, width, height, cand.form.bpp, cand.filters, out);
   }
 
-  // Re-rank top candidates and track both best and structurally distinct runner-up (for Pass 2)
+  // Re-rank top candidates
   const topScr = topCands[0].scrBytes;
+  const isUltraTop = topScr > 600000;
   const isExtremeTop = topScr > 450000;
-  const rerankLevel = (topScr < 80000 || (topCands[0].form.bpp === 1 && topScr <= 190000)) ? 9 : (topScr > 240000 ? 5 : 6);
+  const rerankLevel = isUltraTop ? 4
+    : ((topScr < 80000 || (topCands[0].form.bpp === 1 && topScr <= 190000)) ? 9 : (topScr > 240000 ? 5 : 6));
   const rerankMem = rerankLevel === 9 ? 9 : 8;
-  const rerankFltLv = topScr > 240000 ? 5 : 6;
+  const rerankFltLv = isUltraTop ? 4 : (topScr > 240000 ? 5 : 6);
   const rerankTol = isExtremeTop ? 1.01 : (topScr > 240000 ? 1.02 : ((rerankLevel === 9 && topScr > 80000) ? 1.015 : 1.05));
-  const maxRerank = isExtremeTop ? 2 : topCands.length;
+  const maxRerank = isUltraTop ? 1 : (isExtremeTop ? 2 : topCands.length);
   const ranked = [];
   for (let i = 0; i < maxRerank; i++) {
     const c = topCands[i];
@@ -3176,81 +3144,43 @@ function screenImage(rgba, width, height) {
   const bestRaw = buildCandRawInto(bestR.cand, new Uint8Array(height * rb1));
   const bestZStream = bestR.zStream;
   const bestOh = bestR.cand.oh;
-  const bestTotalZ = bestR.totalBytes;
-  const isUniformF = (f) => { const f0 = f[0]; for (let y = 1; y < f.length; y++) if (f[y] !== f0) return false; return true; };
-  const bestUniform = isUniformF(bestR.cand.filters);
 
-  // Keep structurally distinct runner-up within tol2 (freeing all other buffers immediately for low RSS)
-  const zSize = bestZStream.length;
-  const tol2 = zSize <= 100000 ? 1.025 : (zSize <= 200000 ? 1.018 : 1.012);
-  let cand2 = null;
-  for (let i = 1; i < ranked.length; i++) {
-    const r2 = ranked[i];
-    if (r2.totalBytes > bestTotalZ * tol2) break;
-    const diffForm = r2.cand.form !== bestR.cand.form;
-    let diffRows = height;
-    if (!diffForm) {
-      diffRows = 0;
-      const f1 = bestR.cand.filters, f2 = r2.cand.filters;
-      for (let y = 0; y < height; y++) if (f2[y] !== f1[y]) diffRows++;
-    }
-    if (diffForm || diffRows >= Math.ceil(height * 0.08)) {
-      let c2Raw = null, c2Filters = null;
-      if (diffForm) {
-        const rb2 = width * r2.cand.form.bpp + 1;
-        c2Raw = buildCandRawInto(r2.cand, new Uint8Array(height * rb2));
-      } else {
-        c2Filters = r2.cand.filters;
-      }
-      cand2 = {
-        form: { colourType: r2.cand.form.colourType, bpp: r2.cand.form.bpp, plte: r2.cand.form.plte, trns: r2.cand.form.trns },
-        raw: c2Raw,
-        filters: c2Filters,
-        diffForm,
-        oh: r2.cand.oh,
-        zStream: r2.zStream,
-        totalBytes: r2.totalBytes,
-        diffRows,
-        isUniform: isUniformF(r2.cand.filters),
-      };
-      break;
-    }
-  }
-
-  return { width, height, bestForm, bestRaw, bestZStream, bestOh, bestTotalZ, bestUniform, cand2 };
+  return { width, height, bestForm, bestRaw, bestZStream, bestOh };
 }
 
 function getBaseZopfliBudget(bpp, colourType, zSize) {
   if (bpp === 1) {
-    if (colourType === 3) return zSize < 30000 ? { I: 12, C: 320, B: 44 } : { I: 12, C: 320, B: 48 };
-    return zSize < 50000 ? { I: 12, C: 320, B: 44 } : { I: 14, C: 448, B: 48 };
+    if (colourType === 3) return zSize < 30000 ? { I: 7, C: 160, B: 28 } : { I: 7, C: 160, B: 32 };
+    return zSize < 50000 ? { I: 7, C: 160, B: 28 } : { I: 7, C: 200, B: 32 };
   }
-  if (bpp === 2) return { I: 10, C: 256, B: 44 };
+  if (bpp === 2) return { I: 6, C: 128, B: 28 };
   if (bpp === 3) {
-    if (zSize > 550000) return { I: 5, C: 64, B: 22 };
-    if (zSize > 320000) return { I: 6, C: 96, B: 30 };
-    if (zSize > 200000) return { I: 8, C: 160, B: 38 };
-    if (zSize > 80000) return { I: 12, C: 320, B: 48 };
-    return { I: 9, C: 240, B: 44 };
+    if (zSize > 550000) return { I: 3, C: 32, B: 14 };
+    if (zSize > 320000) return { I: 4, C: 48, B: 18 };
+    if (zSize > 200000) return { I: 5, C: 80, B: 24 };
+    if (zSize > 80000) return { I: 6, C: 144, B: 30 };
+    return { I: 5, C: 112, B: 28 };
   }
-  if (zSize > 550000) return { I: 5, C: 64, B: 22 };
-  if (zSize > 320000) return { I: 6, C: 96, B: 28 };
-  if (zSize > 200000) return { I: 7, C: 128, B: 34 };
-  if (zSize > 80000) return { I: 10, C: 288, B: 48 };
-  return { I: 10, C: 288, B: 48 };
+  if (zSize > 550000) return { I: 3, C: 32, B: 14 };
+  if (zSize > 320000) return { I: 4, C: 48, B: 18 };
+  if (zSize > 200000) return { I: 4, C: 64, B: 22 };
+  return { I: 5, C: 128, B: 30 };
 }
 
+// Calibrated from 40 measured instances across practice/seed1-3/stress (1 unit ~= 10ms CPU)
 function estimatePhase1Work(bpp, colourType, zSize) {
-  if (bpp === 1) return colourType === 3 ? 75 : (zSize > 50000 ? 250 : 140);
-  if (bpp === 2) return 180;
-  if (bpp === 3) return zSize > 450000 ? 340 : (zSize > 260000 ? 240 : 185);
-  return zSize > 450000 ? 380 : (zSize > 260000 ? 260 : 240);
+  if (bpp === 1) return colourType === 3 ? 85 : (zSize > 50000 ? 290 : 145);
+  if (bpp === 2) return 170;
+  if (bpp === 3) return zSize > 600000 ? 155 : (zSize > 260000 ? 220 : 170);
+  return zSize > 600000 ? 185 : (zSize > 260000 ? 230 : 205);
 }
 
 function estimateZopfliWork(rawLen, zSize, I, C) {
   const rM = rawLen / 1000000;
   const zK = zSize / 1000;
-  return rM * (7.8 * I + 0.18 * C) + zK * (0.14 * I + 0.004 * C) + (rM < 1.5 ? 50 : 0);
+  const b1Mul = rawLen < 1200000 ? 1.35 : 1.0;
+  const compMul = zSize < rawLen * 0.035 ? 1.18 : 1.0;
+  return rM * (9.0 * I + 0.15 * C + 38.0) * b1Mul * compMul + zK * 0.36;
 }
 
 // ============================================================================
@@ -3259,9 +3189,7 @@ function estimateZopfliWork(rawLen, zSize, I, C) {
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const W_PASS1_CAP = 5520;
-const W_MAX = 5760;
-const W_PASS2_CAP = 320;
+const W_PASS1_CAP = 3800;
 
 const ids = readdirSync(INPUT_DIR).sort();
 const items = [];
@@ -3302,127 +3230,29 @@ for (let i = 0; i < items.length; i++) totalPass1Work += items[i].estWork;
 const availPass1 = Math.max(900, W_PASS1_CAP - W_phase1);
 const rho = totalPass1Work > availPass1 ? (availPass1 / totalPass1Work) : 1.0;
 
-let W_pass1 = 0;
 for (let i = 0; i < items.length; i++) {
   const it = items[i];
-  it.p1I = rho < 1.0 ? Math.max(3, Math.floor(it.baseI * Math.pow(rho, 0.85))) : it.baseI;
-  it.p1C = rho < 1.0 ? Math.max(24, Math.floor(it.baseC * rho)) : it.baseC;
-  it.p1B = rho < 0.7 ? Math.max(12, Math.floor(it.baseB * rho)) : it.baseB;
+  const isUltra = it.bestZStream.length > 600000;
+  const minI = (rho < 0.70 || (isUltra && rho < 0.78)) ? 2 : 3;
+  it.p1I = rho < 1.0 ? Math.max(minI, Math.floor(it.baseI * Math.pow(rho, 0.85))) : it.baseI;
+  it.p1C = rho < 1.0 ? Math.max(12, Math.floor(it.baseC * rho * (isUltra ? 0.60 : 1.0))) : it.baseC;
+  it.p1B = rho < 0.85 ? Math.max(10, Math.floor(it.baseB * rho)) : it.baseB;
   it.p1Work = estimateZopfliWork(it.bestRaw.length, it.bestZStream.length, it.p1I, it.p1C);
-  it.jobA = null;
-  it.jobB = null;
-  W_pass1 += it.p1Work;
 }
 
-// Pass-2 Deterministic Scheduling (Job A: runner-up light Zopfli, Job B: weak-instance polish)
-let W_rem = Math.min(W_PASS2_CAP, W_MAX - (W_phase1 + W_pass1));
-if (W_rem > 60) {
-  const jobsA = [];
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i];
-    const c2 = it.cand2;
-    if (c2 === null) continue;
-    const zSize = it.bestZStream.length;
-    const tol2 = zSize <= 100000 ? 1.025 : (zSize <= 200000 ? 1.018 : 1.012);
-    const ratio = c2.totalBytes / it.bestTotalZ;
-    if (ratio > tol2) continue;
-    const macroDiff = (c2.form.colourType !== it.bestForm.colourType) || (it.bestUniform !== c2.isUniform);
-    if (!macroDiff && ratio > 1.005) continue;
-    const isBppSmall = c2.form.bpp <= 2;
-    const I2 = isBppSmall ? Math.max(8, Math.round(0.75 * it.p1I)) : Math.max(6, Math.round(0.60 * it.p1I));
-    const C2 = isBppSmall ? Math.round(0.80 * it.p1C) : Math.round(0.65 * it.p1C);
-    const B2 = it.p1B;
-    const rawLen2 = it.height * (it.width * c2.form.bpp + 1);
-    const wA = estimateZopfliWork(rawLen2, c2.zStream.length, I2, C2);
-    const structBonus = macroDiff ? 4.0 : 1.0;
-    const prio = (structBonus * Math.max(0.002, tol2 + 0.008 - ratio)) / Math.max(60, wA);
-    jobsA.push({ idx: i, I2, C2, B2, wA, prio, tieZ: it.bestTotalZ, tieC2: c2.totalBytes, tieRaw: rawLen2 });
-  }
-  jobsA.sort((a, b) => b.prio - a.prio || a.tieZ - b.tieZ || a.tieC2 - b.tieC2 || a.tieRaw - b.tieRaw);
-  let ranA = 0;
-  for (let j = 0; j < jobsA.length && ranA < 2; j++) {
-    const jb = jobsA[j];
-    if (jb.wA <= W_rem) {
-      items[jb.idx].jobA = jb;
-      W_rem -= jb.wA;
-      ranA++;
-    }
-  }
-  if (W_rem > 220) {
-    const jobsB = [];
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      if (it.jobA !== null) continue;
-      const bpp = it.bestForm.bpp;
-      const zSize = it.bestZStream.length;
-      if (zSize < 60000) continue;
-      const rawLen = it.bestRaw.length;
-      const hardness = (zSize / rawLen) * Math.sqrt(bpp);
-      const IB = it.p1I + 4;
-      const CB = Math.round(it.p1C * 1.25);
-      const wB = estimateZopfliWork(rawLen, zSize, IB, CB);
-      jobsB.push({ idx: i, IB, CB, BB: it.p1B, wB, hardness, tieZ: it.bestTotalZ, tieRaw: rawLen });
-    }
-    jobsB.sort((a, b) => b.hardness - a.hardness || b.tieZ - a.tieZ || b.tieRaw - a.tieRaw);
-    let ranB = 0;
-    for (let j = 0; j < jobsB.length && ranB < 1; j++) {
-      const jb = jobsB[j];
-      if (jb.wB <= W_rem) {
-        items[jb.idx].jobB = jb;
-        W_rem -= jb.wB;
-        ranB++;
-      }
-    }
-  }
-}
-
-let _p2Samp = null, _p2Raw = null;
-
-// Phase 2: Pass 1 + scheduled Pass 2 per instance + immediate write & buffer release
+// Phase 2: Pass 1 per instance + immediate write & buffer release
 for (let i = 0; i < items.length; i++) {
   const it = items[i];
   const rowBytes = it.width * it.bestForm.bpp + 1;
   const useH6 = it.bestForm.bpp >= 3 && it.bestZStream.length <= 450000;
   const seedSplits = extractDualSeedSplits(it.bestRaw, it.height, rowBytes, it.bestForm.bpp);
   const zopStream = zopfliDeflateZlib(it.bestRaw, it.bestForm.bpp, rowBytes, it.p1I, it.p1C, it.p1B, seedSplits, useH6);
-  let winForm = it.bestForm;
-  let winStream = zopStream.length < it.bestZStream.length ? zopStream : it.bestZStream;
-  let winTotal = winStream.length + it.bestOh;
-
-  if (it.jobA !== null) {
-    const c2 = it.cand2;
-    const rb2 = it.width * c2.form.bpp + 1;
-    let raw2 = c2.raw;
-    if (!c2.diffForm) {
-      const sLen = it.width * it.height * it.bestForm.bpp;
-      const rLen = it.height * rb2;
-      if (_p2Samp === null || _p2Samp.length < sLen) _p2Samp = new Uint8Array(sLen);
-      if (_p2Raw === null || _p2Raw.length < rLen) _p2Raw = new Uint8Array(rLen);
-      unfilterToSamples(it.bestRaw, it.width, it.height, it.bestForm.bpp, _p2Samp.subarray(0, sLen));
-      raw2 = filterSamplesWithMap(_p2Samp.subarray(0, sLen), it.width, it.height, it.bestForm.bpp, c2.filters, _p2Raw.subarray(0, rLen));
-    }
-    const useH6_2 = c2.form.bpp >= 3 && c2.zStream.length <= 450000;
-    const seeds2 = extractDualSeedSplits(raw2, it.height, rb2, c2.form.bpp);
-    const zop2 = zopfliDeflateZlib(raw2, c2.form.bpp, rb2, it.jobA.I2, it.jobA.C2, it.jobA.B2, seeds2, useH6_2);
-    const best2 = zop2.length < c2.zStream.length ? zop2 : c2.zStream;
-    if (best2.length + c2.oh < winTotal) {
-      winForm = c2.form;
-      winStream = best2;
-      winTotal = best2.length + c2.oh;
-    }
-  } else if (it.jobB !== null) {
-    const cOnly = extractContentTransitionSplits(it.bestRaw, it.height, rowBytes);
-    const zopB = zopfliDeflateZlib(it.bestRaw, it.bestForm.bpp, rowBytes, it.jobB.IB, it.jobB.CB, it.jobB.BB, cOnly.length > 0 ? cOnly : null, useH6);
-    if (zopB.length + it.bestOh < winTotal) {
-      winStream = zopB;
-      winTotal = zopB.length + it.bestOh;
-    }
-  }
+  const winForm = it.bestForm;
+  const winStream = zopStream.length < it.bestZStream.length ? zopStream : it.bestZStream;
 
   const outPng = encodePng(it.width, it.height, winForm.colourType, winForm.plte, winForm.trns, winStream);
   const outDir = join(OUTPUT_DIR, it.id);
   mkdirSync(outDir, { recursive: true });
   writeFileSync(join(outDir, 'image.png'), outPng);
   it.bestRaw = null;
-  it.cand2 = null;
 }

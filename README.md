@@ -26,10 +26,10 @@ How it squeezes:
   write byte-identical output), and the smallest stream wins between the
   zopfli-style encoder and zlib at levels 9, 6 and 5.
 
-Practice set (kit, 8 instances, 1280×720): **800,367 / 1,000,000**,
-against the house baseline fixed-paeth 1.0.0 at **420,399** (+90.4%).
-Per instance: i001 823,778 · i002 831,636 · i003 791,007 · i004 764,854 ·
-i005 827,917 · i006 786,050 · i007 782,439 · i008 795,255 — all 8 answered,
+Practice set (kit, 8 instances, 1280×720): **796,983 / 1,000,000**,
+against the house baseline fixed-paeth 1.0.0 at **420,399** (+89.6%).
+Per instance: i001 822,302 · i002 825,946 · i003 788,721 · i004 760,686 ·
+i005 824,596 · i006 784,333 · i007 777,430 · i008 791,848 — all 8 answered,
 deterministic across two runs.
 
 Run: `node main.ts` (reads `/input/<id>/image.png`, writes
