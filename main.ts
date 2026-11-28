@@ -2063,6 +2063,7 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
   if (useH6) { st.head6.fill(-1); st.prev6.fill(-1); }
 
   let outBlocks = [];
+  let rdBudget = 12; // v3-js L10b: instance-level re-DP call cap (seed3 i002 does 40 un-capped, breaches 40s)
   for (let i = 0; i < blocksSpec.length; i++) {
     const sp = blocksSpec[i];
     const B = sp.bEnd - sp.bStart;
@@ -2098,7 +2099,7 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
             const sl = subSplits[j], sr = subSplits[j + 1];
             const rawSub = makeBlockFromSyms(blk.litLen.subarray(sl, sr), blk.dist.subarray(sl, sr));
             let chosenSub = rawSub;
-            if (doReDp) {
+            if (doReDp && rdBudget-- > 0) {
               const bOff = symOff[sl], bLen = symOff[sr] - bOff;
               const subLL = new Int32Array(286);
               const subD = new Int32Array(30);
