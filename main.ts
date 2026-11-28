@@ -1,6 +1,10 @@
 import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { constants as ZC, deflateSync, inflateSync } from 'node:zlib';
+
+let _native = null;
+try { _native = createRequire(import.meta.url)('./zopfli.node'); } catch { _native = null; }
 
 // ============================================================================
 // 1. CRC-32, Adler-32, PNG Codec (bit depth 8, colour types 0/2/3/4/6)
@@ -3074,7 +3078,9 @@ function screenImage(rgba, width, height) {
     }
 
     if (topCands.length > 0 && topCands[0].form === form) {
-      if ((form.bpp >= 3 || bestFastScore > 50000) && bestFastScore <= 150000) {
+      // EXP-3: run segment local search on small winners too (was gated to
+      // bpp>=3 or score>50000; bpp<=2 small winners never got it).
+      if (bestFastScore <= 150000) {
         const fLS = topCands[0].filters.slice();
         assembleFromAll5(all5, fLS, height, rowBytes, rawA);
         const segH = 12;
@@ -3241,12 +3247,40 @@ for (let i = 0; i < items.length; i++) {
 }
 
 // Phase 2: Pass 1 per instance + immediate write & buffer release
+const NAT_I = 15, NAT_C = 1024, NAT_B = 48;
+// Set-level ultra governor (deterministic: depends only on input composition).
+// Native needs I>=6 to beat the JS re-rank stream, and at I>=6 a 2.7-3.7 MB
+// photo raw costs ~5-14 s CPU each -- 4 such instances blew stress to
+// 59.7 s CPU, so ultra-heavy sets skip native for ultra instances (JS
+// zopfli at governor-minimal budgets, v2.1 parity). When ultra instances
+// are rare (<=2 in the set) native at (6,256,32) is affordable and recovers
+// nearly all of the full-budget gain (bench_stress: I6 within ~3 KB of I15
+// on ultra raws, at ~55% of the CPU).
+const NAT_ULTRA_I = 6, NAT_ULTRA_C = 256, NAT_ULTRA_B = 32;
+const nUltra = items.reduce((a, x) => a + (x.bestZStream.length > 600000 ? 1 : 0), 0);
 for (let i = 0; i < items.length; i++) {
   const it = items[i];
   const rowBytes = it.width * it.bestForm.bpp + 1;
-  const useH6 = it.bestForm.bpp >= 3 && it.bestZStream.length <= 450000;
-  const seedSplits = extractDualSeedSplits(it.bestRaw, it.height, rowBytes, it.bestForm.bpp);
-  const zopStream = zopfliDeflateZlib(it.bestRaw, it.bestForm.bpp, rowBytes, it.p1I, it.p1C, it.p1B, seedSplits, useH6);
+  let zopStream = null;
+  const isUltra = it.bestZStream.length > 600000;
+  const useNative = _native !== null && (!isUltra || nUltra <= 2);
+  if (useNative) {
+    try {
+      const baseI = isUltra ? NAT_ULTRA_I : NAT_I;
+      const baseC = isUltra ? NAT_ULTRA_C : NAT_C;
+      const baseB = isUltra ? NAT_ULTRA_B : NAT_B;
+      const nI = rho < 1.0 ? Math.max(4, Math.floor(baseI * rho * (isUltra ? 0.75 : 1.0))) : baseI;
+      const nC = rho < 1.0 ? Math.max(64, Math.floor(baseC * rho * (isUltra ? 0.5 : 1.0))) : baseC;
+      const nB = rho < 0.85 ? Math.max(16, Math.floor(baseB * rho)) : baseB;
+      const ns = _native.deflateZlib(it.bestRaw, it.bestForm.bpp, rowBytes, nI, nC, nB);
+      if (ns && ns.length >= 6 && (ns[0] & 0x0f) === 8) zopStream = ns;
+    } catch { zopStream = null; }
+  }
+  if (zopStream === null) {
+    const useH6 = it.bestForm.bpp >= 3 && it.bestZStream.length <= 450000;
+    const seedSplits = extractDualSeedSplits(it.bestRaw, it.height, rowBytes, it.bestForm.bpp);
+    zopStream = zopfliDeflateZlib(it.bestRaw, it.bestForm.bpp, rowBytes, it.p1I, it.p1C, it.p1B, seedSplits, useH6);
+  }
   const winForm = it.bestForm;
   const winStream = zopStream.length < it.bestZStream.length ? zopStream : it.bestZStream;
 
