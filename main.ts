@@ -1843,7 +1843,7 @@ function buildPaletteForm(rgba, orderedEntries) {
   return { colourType: 3, bpp: 1, samples: indices, plte, trns };
 }
 
-function orderPaletteAdjacency(rgba, width, height, colours) {
+function orderPaletteAdjacency(rgba, width, height, colours, use2Opt = false) {
   const k = colours.length;
   const baseIdx = new Map();
   for (let i = 0; i < k; i++) baseIdx.set(colours[i].key, i);
@@ -1854,11 +1854,14 @@ function orderPaletteAdjacency(rgba, width, height, colours) {
     const key = (((rgba[d] << 24) | (rgba[d + 1] << 16) | (rgba[d + 2] << 8) | rgba[d + 3]) >>> 0);
     idxBuf[i] = baseIdx.get(key);
   }
+  const hW = use2Opt ? 2 : 1;
+  const leftEdge = new Int32Array(k);
   for (let y = 0; y < height; y++) {
     const row = y * width;
+    leftEdge[idxBuf[row]]++;
     for (let x = 0; x < width; x++) {
       const u = idxBuf[row + x];
-      if (x + 1 < width) { const v = idxBuf[row + x + 1]; if (u !== v) { adj[u * k + v] += 1; adj[v * k + u] += 1; } }
+      if (x + 1 < width) { const v = idxBuf[row + x + 1]; if (u !== v) { adj[u * k + v] += hW; adj[v * k + u] += hW; } }
       if (y + 1 < height) { const v = idxBuf[row + width + x]; if (u !== v) { adj[u * k + v] += 1; adj[v * k + u] += 1; } }
     }
   }
@@ -1866,7 +1869,8 @@ function orderPaletteAdjacency(rgba, width, height, colours) {
   for (let i = 0; i < k; i++) { if (colours[i].a !== 255) trans.push(i); else opaq.push(i); }
   trans.sort((i, j) => colours[i].a - colours[j].a || colours[j].count - colours[i].count || colours[i].key - colours[j].key);
   if (opaq.length > 2) {
-    opaq.sort((i, j) => colours[j].count - colours[i].count || colours[i].key - colours[j].key);
+    if (use2Opt) opaq.sort((i, j) => leftEdge[j] - leftEdge[i] || colours[j].count - colours[i].count || colours[i].key - colours[j].key);
+    else opaq.sort((i, j) => colours[j].count - colours[i].count || colours[i].key - colours[j].key);
     const used = new Uint8Array(k);
     const path = [opaq[0]]; used[opaq[0]] = 1;
     for (let step = 1; step < opaq.length; step++) {
@@ -1879,6 +1883,22 @@ function orderPaletteAdjacency(rgba, width, height, colours) {
         if (w > bestW || (w === bestW && best >= 0 && colours[cand].count > colours[best].count)) { bestW = w; best = cand; }
       }
       path.push(best); used[best] = 1;
+    }
+    if (use2Opt && path.length >= 4 && path.length <= 64) {
+      const m = path.length;
+      let improved = true, passes = 0;
+      while (improved && passes++ < 40) {
+        improved = false;
+        for (let i = 1; i < m - 2; i++) {
+          for (let j = i + 1; j < m - 1; j++) {
+            const a = path[i - 1], b = path[i], c = path[j], d = path[j + 1];
+            if (adj[a * k + c] + adj[b * k + d] > adj[a * k + b] + adj[c * k + d]) {
+              for (let l = i, r = j; l < r; l++, r--) { const tmp = path[l]; path[l] = path[r]; path[r] = tmp; }
+              improved = true;
+            }
+          }
+        }
+      }
     }
     opaq.length = 0;
     for (let i = 0; i < path.length; i++) opaq.push(path[i]);
@@ -1901,7 +1921,7 @@ function buildForms(rgba, width, height) {
       if (tx === 0 && x.a !== y.a) return x.a - y.a;
       return y.count - x.count || x.key - y.key;
     });
-    forms.push({ ...buildPaletteForm(rgba, byFreq), isPalette: true, tryAdaptive: false });
+    forms.push({ ...buildPaletteForm(rgba, byFreq), isPalette: true, tryAdaptive: false, greyPal: grey });
 
     if (!grey) {
       if (opaque && byFreq.length > 1) {
@@ -1918,7 +1938,7 @@ function buildForms(rgba, width, height) {
         for (const [k, cnt] of edgeCnt) { if (cnt > topEdgeCnt) { topEdgeCnt = cnt; topEdgeKey = k; } }
         if (topEdgeKey !== byFreq[0].key) {
           const first = byFreq.find((c) => c.key === topEdgeKey);
-          forms.push({ ...buildPaletteForm(rgba, [first, ...byFreq.filter((c) => c.key !== topEdgeKey)]), isPalette: true, tryAdaptive: false });
+          forms.push({ ...buildPaletteForm(rgba, [first, ...byFreq.filter((c) => c.key !== topEdgeKey)]), isPalette: true, tryAdaptive: false, greyPal: false });
         }
       }
 
@@ -1928,10 +1948,23 @@ function buildForms(rgba, width, height) {
         if (tx === 0 && x.a !== y.a) return x.a - y.a;
         return lum(x) - lum(y) || x.key - y.key;
       });
-      forms.push({ ...buildPaletteForm(rgba, byLuma), isPalette: true, tryAdaptive: true });
-      const byAdj = orderPaletteAdjacency(rgba, width, height, colours);
-      forms.push({ ...buildPaletteForm(rgba, byAdj), isPalette: true, tryAdaptive: true });
+      forms.push({ ...buildPaletteForm(rgba, byLuma), isPalette: true, tryAdaptive: true, greyPal: false });
+      const byAdj = orderPaletteAdjacency(rgba, width, height, colours, false);
+      forms.push({ ...buildPaletteForm(rgba, byAdj), isPalette: true, tryAdaptive: true, greyPal: false });
+      const byAdj2 = orderPaletteAdjacency(rgba, width, height, colours, true);
+      forms.push({ ...buildPaletteForm(rgba, byAdj2), isPalette: true, tryAdaptive: true, greyPal: false });
       return forms;
+    } else if (colours.length <= 180) {
+      // Grey ct=0 vs palette ct=3 crossover (gap-compacted luma + 2-opt adjacency)
+      const byLuma = [...colours].sort((x, y) => {
+        const tx = x.a === 255 ? 1 : 0, ty = y.a === 255 ? 1 : 0;
+        if (tx !== ty) return tx - ty;
+        if (tx === 0 && x.a !== y.a) return x.a - y.a;
+        return lum(x) - lum(y) || x.key - y.key;
+      });
+      forms.push({ ...buildPaletteForm(rgba, byLuma), isPalette: true, tryAdaptive: true, greyPal: true });
+      const byAdj2 = orderPaletteAdjacency(rgba, width, height, colours, true);
+      forms.push({ ...buildPaletteForm(rgba, byAdj2), isPalette: true, tryAdaptive: true, greyPal: true });
     }
   }
 
@@ -2414,7 +2447,7 @@ function compressImage(rgba, width, height) {
 
     if (form.isPalette) {
       const all5 = precomputeAll5Filters(form.samples, width, height, 1);
-      const flts = form.tryAdaptive ? [0, 1, 2] : [0, 1];
+      const flts = form.tryAdaptive ? (form.greyPal ? [0, 1, 2] : [0, 1, 2, 3, 4]) : [0, 1];
       for (let ti = 0; ti < flts.length; ti++) {
         const t = flts[ti];
         const z = deflateSync(all5[t], { level: 5, memLevel: 8 });
@@ -2423,8 +2456,12 @@ function compressImage(rgba, width, height) {
         consider(form, all5[t], oh, sc);
       }
       if (form.tryAdaptive) {
-        const rawPairs = buildPairs(all5, height, rowBytes);
-        consider(form, rawPairs, oh, deflateSync(rawPairs, { level: 5, memLevel: 8 }).length + oh);
+        const rawMinsum = buildMinsum(all5, height, rowBytes);
+        consider(form, rawMinsum, oh, deflateSync(rawMinsum, { level: 5, memLevel: 8 }).length + oh);
+        if (!form.greyPal) {
+          const rawPairs = buildPairs(all5, height, rowBytes);
+          consider(form, rawPairs, oh, deflateSync(rawPairs, { level: 5, memLevel: 8 }).length + oh);
+        }
       }
       continue;
     }
