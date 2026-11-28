@@ -1300,7 +1300,7 @@ function dpForwardPass(
   rowBeats, anyRowBeat, rowDCost, len258Cost,
   matchOff, matchLen, matchDist, matchDSym, run258, reach, peaks, nextPeakIdx, sameRow
 ) {
-  const denseMax = 16;
+  const denseMax = 24; // v3-js L10: denseMax 16->24 (+46 practice)
   for (let i = 0; i < subLen; i++) {
     const ci = subOff + i;
     const c0 = costs[i];
@@ -2093,7 +2093,7 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
 
           const subBlks = [];
           let subTotalBits = 0;
-          const doReDp = false;
+          const doReDp = true; // v3-js L10: re-DP selected sub-blocks with own freqs
           for (let j = 0; j < subSplits.length - 1; j++) {
             const sl = subSplits[j], sr = subSplits[j + 1];
             const rawSub = makeBlockFromSyms(blk.litLen.subarray(sl, sr), blk.dist.subarray(sl, sr));
@@ -2108,7 +2108,7 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
                 else { subLL[LEN_TO_SYM[v - 256]]++; subD[DIST_TO_SYM[blk.dist[k]]]++; }
               }
               subLL[256] = 1;
-              const reBlk = runOptimalDP(data, sp.bStart, bOff, bLen, bpp, rowBytes, 5, subLL, subD, cache, false);
+              const reBlk = runOptimalDP(data, sp.bStart, bOff, bLen, bpp, rowBytes, 2, subLL, subD, cache, false); // v3-js L10: re-DP iters 2 (I2 keeps +302 @ +0.9s; I3/I5 breach 38s cap)
               if (reBlk.bits <= rawSub.bits) chosenSub = reBlk;
             }
             subBlks.push(chosenSub);
