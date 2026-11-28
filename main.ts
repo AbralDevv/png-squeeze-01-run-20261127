@@ -2083,8 +2083,10 @@ function refineStripBands(all5, height, rowBytes, raw, filters, stripH, strat) {
   function snapBoundaries() {
     const bands = getBands();
     if (bands.length <= 1 || bands.length > 36) return;
+    const skipTiny = bands.length > 24;
     for (let b = 0; b < bands.length - 1; b++) {
       const A = bands[b], B = bands[b + 1];
+      if (skipTiny && A.y1 - A.y0 < 4 && B.y1 - B.y0 < 4) continue;
       const fA = A.f, fB = B.f, y = A.y1;
       const winHalf = Math.min(stripH, 36);
       const y0 = Math.max(A.y0, y - winHalf);
@@ -2241,13 +2243,94 @@ function extractContentTransitionSplits(raw, height, rowBytes) {
   return out;
 }
 
+function buildBigEntFast(all5, height, rowBytes, bpp) {
+  const stride = rowBytes - 1;
+  const raw = new Uint8Array(height * rowBytes);
+  const W = new Float64Array(256), c256 = new Int32Array(256), bestC = new Int32Array(256);
+  const hyst = 16 * Math.sqrt(bpp);
+  let Wtot = 0, prevT = -1;
+  for (let y = 0; y < height; y++) {
+    const off = y * rowBytes, start = off + 1, end = off + rowBytes;
+    const logTot = Math.log2(Wtot + stride + 128);
+    let bestT = 0, bestScore = Infinity;
+    for (let t = 0; t < 5; t++) {
+      c256.fill(0);
+      const f = all5[t];
+      for (let i = start; i < end; i++) c256[f[i]]++;
+      let ce = prevT !== -1 && t !== prevT ? hyst : 0;
+      for (let b = 0; b < 256; b++) {
+        const cb = c256[b];
+        if (cb > 0) ce += cb * (logTot - Math.log2(W[b] + cb + 0.5));
+      }
+      if (ce < bestScore) { bestScore = ce; bestT = t; bestC.set(c256); }
+    }
+    raw.set(all5[bestT].subarray(off, off + rowBytes), off);
+    prevT = bestT;
+    for (let b = 0; b < 256; b++) W[b] = W[b] * 0.9375 + bestC[b];
+    Wtot = Wtot * 0.9375 + stride;
+  }
+  return raw;
+}
+
+function rowSignedSum(buf, off, rowBytes) {
+  let s = 0;
+  for (let i = off + 1, end = off + rowBytes; i < end; i++) { const v = buf[i]; s += v < 128 ? v : 256 - v; }
+  return s;
+}
+
+// Neon #2: 1-row boundary override at sharp horizontal edges without breaking filter bands
+function apply1RowBoundaryOverride(all5, height, rowBytes, raw) {
+  let out = null;
+  for (let y = 1; y < height; y++) {
+    const off = y * rowBytes, curF = raw[off];
+    if (curF < 2) continue;
+    const sCur = rowSignedSum(all5[curF], off, rowBytes);
+    const s0 = rowSignedSum(all5[0], off, rowBytes);
+    const s1 = rowSignedSum(all5[1], off, rowBytes);
+    const bestLowF = s0 <= s1 ? 0 : 1, bestLowS = s0 <= s1 ? s0 : s1;
+    if (sCur > 1.75 * bestLowS && sCur - bestLowS > 128) {
+      if (out === null) out = raw.slice();
+      out.set(all5[bestLowF].subarray(off, off + rowBytes), off);
+    }
+  }
+  return out;
+}
+
+// Neon #4: Alpha shadow-zone Sub (1) / Up (2) preference on ct=6
+function applyAlphaShadowFilter(all5, rgba, width, height, rowBytes, raw) {
+  let out = null;
+  for (let y = 0; y < height; y++) {
+    let op = 0, sh = 0;
+    for (let x = 0, d = y * width * 4; x < width; x++, d += 4) {
+      const a = rgba[d + 3];
+      if (a === 255) { op++; break; }
+      if (a > 0 && rgba[d] === 0 && rgba[d + 1] === 0 && rgba[d + 2] === 0) sh++;
+    }
+    if (op > 0 || sh <= 8) continue;
+    const off = y * rowBytes;
+    const s1 = rowSignedSum(all5[1], off, rowBytes);
+    const s2 = rowSignedSum(all5[2], off, rowBytes);
+    const bestF = s1 <= s2 ? 1 : 2;
+    if (raw[off] !== bestF) {
+      if (out === null) out = raw.slice();
+      out.set(all5[bestF].subarray(off, off + rowBytes), off);
+    }
+  }
+  return out;
+}
+
 function extractFilterBandSplits(raw, height, rowBytes, bpp) {
+  const fSmooth = new Uint8Array(height);
+  for (let y = 0; y < height; y++) fSmooth[y] = raw[y * rowBytes];
+  for (let y = 1; y < height - 1; y++) {
+    if (fSmooth[y - 1] === fSmooth[y + 1] && fSmooth[y] !== fSmooth[y - 1]) fSmooth[y] = fSmooth[y - 1];
+  }
   const bands = [];
   let y = 0;
   while (y < height) {
-    const f = raw[y * rowBytes];
+    const f = fSmooth[y];
     let y1 = y + 1;
-    while (y1 < height && raw[y1 * rowBytes] === f) y1++;
+    while (y1 < height && fSmooth[y1] === f) y1++;
     bands.push({ y0: y, y1, f });
     y = y1;
   }
@@ -2300,11 +2383,27 @@ function compressImage(rgba, width, height) {
   const topCands = [];
   let bestF0Cand = null;
 
+  function sameFilterMap(a, b, rowBytes) {
+    if (a.length !== b.length) return false;
+    for (let off = 0; off < a.length; off += rowBytes) if (a[off] !== b[off]) return false;
+    return true;
+  }
+
   function consider(form, raw, oh, scrBytes) {
-    if (topCands.length < 3 || scrBytes < topCands[topCands.length - 1].scrBytes) {
+    const rb = width * form.bpp + 1;
+    for (let i = 0; i < topCands.length; i++) {
+      if (topCands[i].form === form && sameFilterMap(topCands[i].raw, raw, rb)) {
+        if (scrBytes < topCands[i].scrBytes) {
+          topCands[i] = { form, raw, oh, scrBytes };
+          topCands.sort((a, b) => a.scrBytes - b.scrBytes);
+        }
+        return;
+      }
+    }
+    if (topCands.length < 4 || scrBytes < topCands[topCands.length - 1].scrBytes) {
       topCands.push({ form, raw, oh, scrBytes });
       topCands.sort((a, b) => a.scrBytes - b.scrBytes);
-      if (topCands.length > 3) topCands.pop();
+      if (topCands.length > 4) topCands.pop();
     }
   }
 
@@ -2340,37 +2439,52 @@ function compressImage(rgba, width, height) {
     if (bestF0Cand === null || f0Probe < bestF0Cand.scrBytes) bestF0Cand = { form, raw: all5[0], oh, scrBytes: f0Probe };
     consider(form, all5[0], oh, f0Probe);
     const scrLv = f0Probe > 280000 ? 4 : 5;
+    let f4Def = Infinity;
     for (let t = 1; t < 5; t++) {
       const z = deflateSync(all5[t], { level: scrLv, memLevel: 8 });
       const sc = z.length + oh;
+      if (t === 4) f4Def = sc;
       if (sc < bestFastScore) bestFastScore = sc;
       consider(form, all5[t], oh, sc);
     }
+    const f4Flt = deflateSync(all5[4], { level: scrLv, memLevel: 8, strategy: ZC.Z_FILTERED }).length + oh;
+    const scrStrat = (f4Flt < f4Def && f4Flt <= bestFastScore * 1.02) ? ZC.Z_FILTERED : ZC.Z_DEFAULT_STRATEGY;
+    if (f4Flt < bestFastScore) { bestFastScore = f4Flt; consider(form, all5[4], oh, f4Flt); }
+    const scrOpt = { level: scrLv, memLevel: 8, strategy: scrStrat };
 
     const rawMinsum = buildMinsum(all5, height, rowBytes);
-    const minsumScore = deflateSync(rawMinsum, { level: scrLv, memLevel: 8 }).length + oh;
+    const minsumScore = deflateSync(rawMinsum, scrOpt).length + oh;
     if (minsumScore < bestFastScore) bestFastScore = minsumScore;
     consider(form, rawMinsum, oh, minsumScore);
 
     const rawPairs = buildPairs(all5, height, rowBytes);
-    const pairsScore = deflateSync(rawPairs, { level: scrLv, memLevel: 8 }).length + oh;
+    const pairsScore = deflateSync(rawPairs, scrOpt).length + oh;
     if (pairsScore < bestFastScore) bestFastScore = pairsScore;
     consider(form, rawPairs, oh, pairsScore);
+
+    // Fast BigEnt-EMA model candidate (~10ms)
+    if (form.bpp >= 3 || f0Probe > 60000) {
+      const rawBigEnt = buildBigEntFast(all5, height, rowBytes, form.bpp);
+      const beScore = deflateSync(rawBigEnt, scrOpt).length + oh;
+      if (beScore < bestFastScore) bestFastScore = beScore;
+      consider(form, rawBigEnt, oh, beScore);
+    }
 
     // Hysteresis 1-row brute first on bpp <= 2 (dominates textured greyscale like i004 and prunes strip refine!)
     if (form.bpp <= 2) {
       const rawB1 = buildRowBrute(all5, height, rowBytes, 32768, 4, ZC.Z_DEFAULT_STRATEGY, 3);
-      const b1Score = deflateSync(rawB1, { level: scrLv, memLevel: 8 }).length + oh;
+      const b1Score = deflateSync(rawB1, scrOpt).length + oh;
       if (b1Score < bestFastScore) bestFastScore = b1Score;
       consider(form, rawB1, oh, b1Score);
     }
 
-    // Stage 1: Fast coarse uniform-strip trials (adaptive speed for huge full-screen photos!)
+    // Stage 1: Adaptive uniform-strip trials (includes fine strip 12 on textured/photo images!)
     const isHugePhoto = bestFastScore > 260000;
-    const stripSizes = isHugePhoto ? [24, 48] : (f0Score < pairsScore ? [24, 32, 48, 64] : [24, 32, 48]);
+    const stripSizes = isHugePhoto ? [24, 48]
+      : (f0Score < pairsScore ? [24, 32, 48, 64] : (form.bpp >= 3 ? [12, 24, 32, 48] : [24, 32, 48]));
     const coarseStrips = [];
     for (let si = 0; si < stripSizes.length; si++) {
-      const st = buildStripCoarse(all5, height, rowBytes, stripSizes[si], ZC.Z_DEFAULT_STRATEGY, isHugePhoto);
+      const st = buildStripCoarse(all5, height, rowBytes, stripSizes[si], scrStrat, isHugePhoto);
       let dup = false;
       for (let pi = 0; pi < coarseStrips.length; pi++) {
         const pf = coarseStrips[pi].filters;
@@ -2379,7 +2493,7 @@ function compressImage(rgba, width, height) {
         if (sameF) { dup = true; break; }
       }
       if (dup) continue;
-      const z = deflateSync(st.raw, { level: scrLv, memLevel: 8 });
+      const z = deflateSync(st.raw, scrOpt);
       coarseStrips.push({ ...st, score: z.length + oh });
     }
     coarseStrips.sort((a, b) => a.score - b.score);
@@ -2392,8 +2506,18 @@ function compressImage(rgba, width, height) {
       if (coarseStrips[ri].score > bestFastScore * refineGate) break;
       const cs = coarseStrips[ri];
       const refined = refineStripBands(all5, height, rowBytes, cs.raw, cs.filters, cs.stripH, cs.strat);
-      const z = deflateSync(refined, { level: scrLv, memLevel: 8 });
+      const z = deflateSync(refined, scrOpt);
       consider(form, refined, oh, z.length + oh);
+    }
+
+    // Neon #2 & #4: 1-row boundary override + alpha shadow-zone filter preference (zero-regression screened)
+    if (topCands.length > 0 && topCands[0].form === form) {
+      const ov = apply1RowBoundaryOverride(all5, height, rowBytes, topCands[0].raw);
+      if (ov !== null) consider(form, ov, oh, deflateSync(ov, scrOpt).length + oh);
+      if (form.colourType === 6) {
+        const sh = applyAlphaShadowFilter(all5, rgba, width, height, rowBytes, topCands[0].raw);
+        if (sh !== null) consider(form, sh, oh, deflateSync(sh, scrOpt).length + oh);
+      }
     }
   }
 
