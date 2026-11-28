@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { constants as ZC, deflateSync, inflateSync } from 'node:zlib';
 
@@ -43,6 +43,27 @@ function paeth(a, b, c) {
   return pb <= pc ? b : c;
 }
 
+let _decRgba = null;
+let _decSamples = null;
+let _fileBuf = null;
+
+function readFileReuse(p) {
+  const fd = openSync(p, 'r');
+  try {
+    const sz = fstatSync(fd).size;
+    if (_fileBuf === null || _fileBuf.length < sz) _fileBuf = Buffer.allocUnsafe(sz);
+    let off = 0;
+    while (off < sz) {
+      const n = readSync(fd, _fileBuf, off, sz - off, off);
+      if (n <= 0) break;
+      off += n;
+    }
+    return _fileBuf.subarray(0, sz);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function decodePng(bytes) {
   for (let i = 0; i < 8; i++) {
     if (bytes[i] !== PNG_SIG[i]) throw new Error('Invalid PNG signature');
@@ -77,8 +98,39 @@ function decodePng(bytes) {
 
   const bpp = CT_BPP[colourType];
   const stride = width * bpp;
-  const raw = inflateSync(idatParts.length === 1 ? idatParts[0] : Buffer.concat(idatParts));
-  const samples = new Uint8Array(height * stride);
+  const idatBuf = idatParts.length === 1 ? idatParts[0] : Buffer.concat(idatParts);
+  const rawLen = height * (stride + 1);
+  let raw = null;
+  if (idatBuf.length >= 6 && (idatBuf[0] & 0x0f) === 8 && (idatBuf[1] & 0x20) === 0) {
+    ensureScratchRaw(rawLen);
+    let p = 2, outP = 0, ok = true, fin = 0;
+    while (!fin) {
+      if (p + 5 > idatBuf.length) { ok = false; break; }
+      const hdr = idatBuf[p++];
+      fin = hdr & 1;
+      if (((hdr >>> 1) & 3) !== 0) { ok = false; break; }
+      const blen = idatBuf[p] | (idatBuf[p + 1] << 8);
+      const nlen = idatBuf[p + 2] | (idatBuf[p + 3] << 8);
+      p += 4;
+      if (((blen ^ 0xffff) & 0xffff) !== nlen || p + blen > idatBuf.length || outP + blen > rawLen) { ok = false; break; }
+      _scrRawA.set(idatBuf.subarray(p, p + blen), outP);
+      p += blen; outP += blen;
+    }
+    if (ok && outP === rawLen) raw = _scrRawA.subarray(0, rawLen);
+  }
+  if (raw === null) raw = inflateSync(idatBuf);
+  const n = width * height;
+  const rgbaLen = n * 4;
+  if (_decRgba === null || _decRgba.length < rgbaLen) _decRgba = new Uint8Array(rgbaLen);
+  const rgba = _decRgba.subarray(0, rgbaLen);
+  let samples;
+  if (colourType === 6) {
+    samples = rgba;
+  } else {
+    const sLen = height * stride;
+    if (_decSamples === null || _decSamples.length < sLen) _decSamples = new Uint8Array(sLen);
+    samples = _decSamples.subarray(0, sLen);
+  }
 
   for (let y = 0; y < height; y++) {
     const src = y * (stride + 1);
@@ -112,10 +164,8 @@ function decodePng(bytes) {
     }
   }
 
-  const n = width * height;
-  const rgba = new Uint8Array(n * 4);
   if (colourType === 6) {
-    rgba.set(samples);
+    // samples already points into rgba
   } else if (colourType === 2) {
     const key = trns === null ? -1 : ((trns[1] << 16) | (trns[3] << 8) | trns[5]);
     for (let i = 0, s = 0, d = 0; i < n; i++, s += 3, d += 4) {
@@ -542,6 +592,11 @@ function hash3(b0, b1, b2) {
 function hash4(b0, b1, b2, b3) {
   return (Math.imul((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)), 0x1e35a7bd) >>> (32 - H4_BITS)) & H4_MASK;
 }
+function hash6(b0, b1, b2, b3, b4, b5) {
+  const v1 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  const v2 = b4 | (b5 << 8);
+  return (Math.imul(v1 ^ Math.imul(v2, 0x9e3779b1), 0x1e35a7bd) >>> (32 - H4_BITS)) & H4_MASK;
+}
 
 let _runCap = 0, _runSame = null, _runSameBpp = null, _runSameRow = null;
 function computeRuns(data, start, end, bpp, rowBytes) {
@@ -587,20 +642,32 @@ function computeRuns(data, start, end, bpp, rowBytes) {
   return { same, sameBpp, hasSameBpp, sameRow, hasSameRow };
 }
 
+const _lzHead = new Int32Array(H3_SIZE);
+const _lzPrev = new Int32Array(WIN_SIZE);
+let _lzSymCap = 0, _lzSymLL = null, _lzSymD = null, _lzSymPos = null;
+
 function fastLazyLZ77(data, bpp, maxChain = 48) {
   const n = data.length;
-  const head = new Int32Array(H3_SIZE).fill(-1);
-  const prev = new Int32Array(WIN_SIZE).fill(-1);
-  let cap = Math.max(4096, n >>> 2);
-  let symLitLen = new Uint16Array(cap);
-  let symDist = new Uint16Array(cap);
-  let symPos = new Int32Array(cap);
+  const head = _lzHead; head.fill(-1);
+  const prev = _lzPrev; prev.fill(-1);
+  const needCap = Math.max(4096, n >>> 2);
+  if (_lzSymCap < needCap) {
+    _lzSymCap = needCap;
+    _lzSymLL = new Uint16Array(_lzSymCap);
+    _lzSymD = new Uint16Array(_lzSymCap);
+    _lzSymPos = new Int32Array(_lzSymCap);
+  }
+  let cap = _lzSymCap;
+  let symLitLen = _lzSymLL;
+  let symDist = _lzSymD;
+  let symPos = _lzSymPos;
   let numSyms = 0;
   function grow() {
-    cap *= 2;
-    const nl = new Uint16Array(cap); nl.set(symLitLen); symLitLen = nl;
-    const nd = new Uint16Array(cap); nd.set(symDist); symDist = nd;
-    const np = new Int32Array(cap); np.set(symPos); symPos = np;
+    cap = Math.min(n + 64, Math.max(cap + (cap >>> 1), cap + 65536));
+    const nl = new Uint16Array(cap); nl.set(symLitLen.subarray(0, numSyms)); symLitLen = _lzSymLL = nl;
+    const nd = new Uint16Array(cap); nd.set(symDist.subarray(0, numSyms)); symDist = _lzSymD = nd;
+    const np = new Int32Array(cap); np.set(symPos.subarray(0, numSyms)); symPos = _lzSymPos = np;
+    _lzSymCap = cap;
   }
   let bestL = 0, bestD = 0;
   function findBest(pos) {
@@ -807,10 +874,10 @@ function splitLZ77Blocks(symLitLen, symDist, numSyms, maxBlocks = 28, initialSpl
 let _mcBCap = 0, _mcOff = null, _mcRun258 = null, _mcReach = null, _mcPeaks = null, _mcNextPeak = null;
 let _mcMCap = 0, _mcLen = null, _mcDist = null, _mcDSym = null;
 
-function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st) {
+function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, useH6 = false) {
   const B = bEnd - bStart;
   const { same, sameBpp, hasSameBpp, sameRow, hasSameRow } = computeRuns(data, bStart, bEnd, bpp, rowBytes);
-  const { head3, prev3, head4, prev4, head2, prev2, headB, prevB } = st;
+  const { head3, prev3, head4, prev4, head2, prev2, headB, prevB, head6, prev6 } = st;
   const bppSym = DIST_TO_SYM[bpp];
   const rowSym = rowBytes <= WIN_SIZE ? DIST_TO_SYM[rowBytes] : 29;
   const h3Win = 32768;
@@ -861,8 +928,13 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st) {
         const h3 = hash3(b0, b1, b2);
         prev3[pos & WIN_MASK] = head3[h3]; head3[h3] = pos;
         if (rem >= 4) {
-          const h4 = hash4(b0, b1, b2, data[pos + 3]);
+          const b3 = data[pos + 3];
+          const h4 = hash4(b0, b1, b2, b3);
           prev4[pos & WIN_MASK] = head4[h4]; head4[h4] = pos;
+          if (useH6 && rem >= 6) {
+            const h6 = hash6(b0, b1, b2, b3, data[pos + 4], data[pos + 5]);
+            prev6[pos & WIN_MASK] = head6[h6]; head6[h6] = pos;
+          }
         }
         const h2 = (255 << 8) | b0;
         prev2[pos & WIN_MASK] = head2[h2]; head2[h2] = pos;
@@ -882,6 +954,10 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st) {
           prev4[pos & WIN_MASK] = head4[h4]; head4[h4] = pos;
           const hb = ((255 << 8) ^ ((b0 * 31 + b1 * 17 + b2 * 7 + b3) & 0xff)) & 0xffff;
           prevB[pos & WIN_MASK] = headB[hb]; headB[hb] = pos;
+          if (useH6 && rem >= 6) {
+            const h6 = hash6(b0, b1, b2, b3, data[pos + 4], data[pos + 5]);
+            prev6[pos & WIN_MASK] = head6[h6]; head6[h6] = pos;
+          }
         }
       }
       continue;
@@ -907,6 +983,18 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st) {
         bestLen = l;
         if (mCount > posStart && matchDSym[mCount - 1] === bppSym) { matchLen[mCount - 1] = l; matchDist[mCount - 1] = bpp; }
         else { matchLen[mCount] = l; matchDist[mCount] = bpp; matchDSym[mCount] = bppSym; mCount++; }
+      }
+    }
+
+    if (bestLen < maxLen && hasSameBpp) {
+      const d2 = bpp << 1;
+      if (pos >= d2 && data[pos - d2] === b0 && data[pos - d2 + 1] === b1 && data[pos - d2 + 2] === b2) {
+        let l = 3; while (l < maxLen && data[pos - d2 + l] === data[pos + l]) l++;
+        if (l > bestLen) {
+          bestLen = l; const ds = DIST_TO_SYM[d2];
+          if (mCount > posStart && matchDSym[mCount - 1] === ds) { matchLen[mCount - 1] = l; matchDist[mCount - 1] = d2; }
+          else { matchLen[mCount] = l; matchDist[mCount] = d2; matchDSym[mCount] = ds; mCount++; }
+        }
       }
     }
 
@@ -1000,8 +1088,10 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st) {
           }
         }
 
+        const doH6 = useH6 && maxLen >= 6 && !useH2 && !useHB && rowL < maxLen;
         if (bestLen < maxLen) {
-          let chain = useHB && chainLimit > 96 ? ((chainLimit * 3) >>> 2) : chainLimit;
+          let chain = useHB && chainLimit > 96 ? ((chainLimit * 3) >>> 2)
+            : (doH6 ? (bestLen >= 6 ? 0 : (chainLimit > 64 ? 64 : chainLimit)) : chainLimit);
           let scanEnd = data[pos + bestLen], scanEndM1 = data[pos + bestLen - 1];
           const chainArr = useH2 ? prev2 : (useHB ? prevB : prev4);
           const lStart = (useH2 && sHere <= 255) ? sHere : 4;
@@ -1016,7 +1106,7 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st) {
                 const ds = DIST_TO_SYM[d];
                 if (mCount > posStart && matchDSym[mCount - 1] === ds) { matchLen[mCount - 1] = l; matchDist[mCount - 1] = d; }
                 else { matchLen[mCount] = l; matchDist[mCount] = d; matchDSym[mCount] = ds; mCount++; }
-                if (bestLen === maxLen) break;
+                if (bestLen === maxLen || (doH6 && bestLen >= 6)) break;
                 scanEnd = data[pos + bestLen]; scanEndM1 = data[pos + bestLen - 1];
               }
             }
@@ -1025,24 +1115,48 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st) {
             p = next;
           }
         }
-      }
-      prev4[pos & WIN_MASK] = head4[h4];
-      head4[h4] = pos;
-    }
-
-    // Neon #3: Stride-aligned O(1) probing at 2*bpp, rowBytes, 2*rowBytes, 3*rowBytes, 4*rowBytes
-    if (bestLen < maxLen) {
-      if (bpp > 1) {
-        const d2 = bpp << 1;
-        if (pos >= d2 && data[pos - d2] === b0 && data[pos - d2 + 1] === b1 && data[pos - d2 + 2] === b2) {
-          let l = 3; while (l < maxLen && data[pos - d2 + l] === data[pos + l]) l++;
-          if (l > bestLen) {
-            bestLen = l; const ds = DIST_TO_SYM[d2];
-            if (mCount > posStart && matchDSym[mCount - 1] === ds) { matchLen[mCount - 1] = l; matchDist[mCount - 1] = d2; }
-            else { matchLen[mCount] = l; matchDist[mCount] = d2; matchDSym[mCount] = ds; mCount++; }
+        const runH6Now = useH6 && maxLen >= 6 && bestLen < maxLen && rowL < maxLen && !useH2 && (!useHB || sameBpp[i] <= 20);
+        if (runH6Now) {
+          const b4 = data[pos + 4], b5 = data[pos + 5];
+          const h6 = hash6(b0, b1, b2, b3, b4, b5);
+          let p6 = head6[h6];
+          let chain6 = useHB ? (chainLimit > 96 ? 96 : chainLimit) : (chainLimit << 1);
+          let curBest = bestLen < 5 ? 5 : bestLen;
+          let scanEnd6 = data[pos + curBest], scanEnd6M1 = data[pos + curBest - 1];
+          while (p6 >= minPos && chain6-- > 0) {
+            if (data[p6 + curBest] === scanEnd6 && data[p6 + curBest - 1] === scanEnd6M1 &&
+                data[p6] === b0 && data[p6 + 1] === b1 && data[p6 + 2] === b2 && data[p6 + 3] === b3 &&
+                data[p6 + 4] === b4 && data[p6 + 5] === b5) {
+              let l = 6;
+              while (l < maxLen && data[p6 + l] === data[pos + l]) l++;
+              if (l > bestLen) {
+                bestLen = l;
+                curBest = l;
+                const d = pos - p6;
+                const ds = DIST_TO_SYM[d];
+                if (mCount > posStart && matchDSym[mCount - 1] === ds) { matchLen[mCount - 1] = l; matchDist[mCount - 1] = d; }
+                else { matchLen[mCount] = l; matchDist[mCount] = d; matchDSym[mCount] = ds; mCount++; }
+                if (bestLen === maxLen) break;
+                scanEnd6 = data[pos + curBest]; scanEnd6M1 = data[pos + curBest - 1];
+              }
+            }
+            const next = prev6[p6 & WIN_MASK];
+            if (next >= p6) break;
+            p6 = next;
           }
         }
       }
+      prev4[pos & WIN_MASK] = head4[h4];
+      head4[h4] = pos;
+      if (useH6 && maxLen >= 6) {
+        const h6 = hash6(b0, b1, b2, b3, data[pos + 4], data[pos + 5]);
+        prev6[pos & WIN_MASK] = head6[h6];
+        head6[h6] = pos;
+      }
+    }
+
+    // Neon #3: Stride-aligned O(1) probing at rowBytes, 2*rowBytes, 3*rowBytes, 4*rowBytes
+    if (bestLen < maxLen) {
       if (rowL > bestLen) {
         bestLen = rowL;
         if (mCount > posStart && matchDSym[mCount - 1] === rowSym) { matchLen[mCount - 1] = rowL; matchDist[mCount - 1] = rowBytes; }
@@ -1365,7 +1479,7 @@ function dpForwardPass(
   }
 }
 
-function runOptimalDP(data, bStart, subOff, subLen, bpp, rowBytes, numIters, initLLFreq, initDFreq, cache) {
+function runOptimalDP(data, bStart, subOff, subLen, bpp, rowBytes, numIters, initLLFreq, initDFreq, cache, allowLitProbe = false) {
   const { matchOff, matchLen, matchDist, matchDSym, run258, reach, peaks, nextPeakIdx, sameRow, hasSameRow } = cache;
   const SCALE = 128;
   const INF = 0x7fffffff;
@@ -1422,7 +1536,7 @@ function runOptimalDP(data, bStart, subOff, subLen, bpp, rowBytes, numIters, ini
   let polishStage = 0;
   let polishBitsBefore = 0;
   let pureLiteralChecked = false;
-  const doLitProbe = subLen >= 512 && numIters >= 6;
+  const doLitProbe = allowLitProbe && subLen >= 512 && numIters >= 3;
   let basin0Bits = 1e18;
 
   for (let iter = 0; iter < numIters; iter++) {
@@ -1835,8 +1949,21 @@ function refineAdjacentBoundary(a, b) {
   return null;
 }
 
-function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, seedByteSplits) {
-  let lazy = fastLazyLZ77(data, bpp, 48);
+const _zopSt = {
+  head3: new Int32Array(H3_SIZE),
+  prev3: new Int32Array(WIN_SIZE),
+  head4: new Int32Array(H4_SIZE),
+  prev4: new Int32Array(WIN_SIZE),
+  head2: new Int32Array(65536),
+  prev2: new Int32Array(WIN_SIZE),
+  headB: new Int32Array(65536),
+  prevB: new Int32Array(WIN_SIZE),
+  head6: new Int32Array(H4_SIZE),
+  prev6: new Int32Array(WIN_SIZE),
+};
+
+function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, seedByteSplits, useH6 = false) {
+  let lazy = fastLazyLZ77(data, bpp, numIters <= 4 ? 24 : 48);
 
   let candSymSeeds = null;
   if (seedByteSplits !== null && seedByteSplits.length > 0) {
@@ -1890,23 +2017,19 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
   }
 
   lazy = null;
-  const st = {
-    head3: new Int32Array(H3_SIZE).fill(-1),
-    prev3: new Int32Array(WIN_SIZE).fill(-1),
-    head4: new Int32Array(H4_SIZE).fill(-1),
-    prev4: new Int32Array(WIN_SIZE).fill(-1),
-    head2: new Int32Array(65536).fill(-1),
-    prev2: new Int32Array(WIN_SIZE).fill(-1),
-    headB: new Int32Array(65536).fill(-1),
-    prevB: new Int32Array(WIN_SIZE).fill(-1),
-  };
+  const st = _zopSt;
+  st.head3.fill(-1); st.prev3.fill(-1);
+  st.head4.fill(-1); st.prev4.fill(-1);
+  st.head2.fill(-1); st.prev2.fill(-1);
+  st.headB.fill(-1); st.prevB.fill(-1);
+  if (useH6) { st.head6.fill(-1); st.prev6.fill(-1); }
 
   let outBlocks = [];
   for (let i = 0; i < blocksSpec.length; i++) {
     const sp = blocksSpec[i];
     const B = sp.bEnd - sp.bStart;
-    const cache = buildBlockMatchCache(data, sp.bStart, sp.bEnd, bpp, rowBytes, maxChain, st);
-    const blk = runOptimalDP(data, sp.bStart, 0, B, bpp, rowBytes, numIters, sp.initLL, sp.initD, cache);
+    const cache = buildBlockMatchCache(data, sp.bStart, sp.bEnd, bpp, rowBytes, maxChain, st, useH6);
+    const blk = runOptimalDP(data, sp.bStart, 0, B, bpp, rowBytes, numIters, sp.initLL, sp.initD, cache, true);
 
     if (blk.type !== 0 && blk.count >= 300) {
       let subSplits = splitLZ77Blocks(blk.litLen, blk.dist, blk.count, 6, null);
@@ -1932,20 +2055,24 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
 
           const subBlks = [];
           let subTotalBits = 0;
+          const doReDp = numIters >= 5;
           for (let j = 0; j < subSplits.length - 1; j++) {
             const sl = subSplits[j], sr = subSplits[j + 1];
-            const bOff = symOff[sl], bLen = symOff[sr] - bOff;
-            const subLL = new Int32Array(286);
-            const subD = new Int32Array(30);
-            for (let k = sl; k < sr; k++) {
-              const v = blk.litLen[k];
-              if (v < 256) subLL[v]++;
-              else { subLL[LEN_TO_SYM[v - 256]]++; subD[DIST_TO_SYM[blk.dist[k]]]++; }
-            }
-            subLL[256] = 1;
-            const reBlk = runOptimalDP(data, sp.bStart, bOff, bLen, bpp, rowBytes, 5, subLL, subD, cache);
             const rawSub = makeBlockFromSyms(blk.litLen.subarray(sl, sr), blk.dist.subarray(sl, sr));
-            const chosenSub = reBlk.bits <= rawSub.bits ? reBlk : rawSub;
+            let chosenSub = rawSub;
+            if (doReDp) {
+              const bOff = symOff[sl], bLen = symOff[sr] - bOff;
+              const subLL = new Int32Array(286);
+              const subD = new Int32Array(30);
+              for (let k = sl; k < sr; k++) {
+                const v = blk.litLen[k];
+                if (v < 256) subLL[v]++;
+                else { subLL[LEN_TO_SYM[v - 256]]++; subD[DIST_TO_SYM[blk.dist[k]]]++; }
+              }
+              subLL[256] = 1;
+              const reBlk = runOptimalDP(data, sp.bStart, bOff, bLen, bpp, rowBytes, 5, subLL, subD, cache, false);
+              if (reBlk.bits <= rawSub.bits) chosenSub = reBlk;
+            }
             subBlks.push(chosenSub);
             subTotalBits += chosenSub.bits;
           }
@@ -2055,6 +2182,21 @@ function findTransparentKey(rgba, grey) {
   return key;
 }
 
+let _palPool = [];
+let _palPoolIdx = 0;
+let _adjIdxBuf = null;
+let _nonPalSamples = null;
+
+function allocPalIndices(n) {
+  let buf = _palPool[_palPoolIdx];
+  if (!buf || buf.length < n) {
+    buf = new Uint8Array(n);
+    _palPool[_palPoolIdx] = buf;
+  }
+  _palPoolIdx++;
+  return buf.subarray(0, n);
+}
+
 function buildPaletteForm(rgba, orderedEntries) {
   const k = orderedEntries.length;
   const idxMap = new Map();
@@ -2072,7 +2214,7 @@ function buildPaletteForm(rgba, orderedEntries) {
     for (let i = 0; i < trnsLen; i++) trns[i] = orderedEntries[i].a;
   }
   const n = rgba.length >>> 2;
-  const indices = new Uint8Array(n);
+  const indices = allocPalIndices(n);
   for (let i = 0, d = 0; i < n; i++, d += 4) {
     const key = (((rgba[d] << 24) | (rgba[d + 1] << 16) | (rgba[d + 2] << 8) | rgba[d + 3]) >>> 0);
     indices[i] = idxMap.get(key);
@@ -2086,7 +2228,8 @@ function orderPaletteAdjacency(rgba, width, height, colours, use2Opt = false) {
   for (let i = 0; i < k; i++) baseIdx.set(colours[i].key, i);
   const adj = new Float64Array(k * k);
   const n = width * height;
-  const idxBuf = new Uint8Array(n);
+  if (_adjIdxBuf === null || _adjIdxBuf.length < n) _adjIdxBuf = new Uint8Array(n);
+  const idxBuf = _adjIdxBuf.subarray(0, n);
   for (let i = 0, d = 0; i < n; i++, d += 4) {
     const key = (((rgba[d] << 24) | (rgba[d + 1] << 16) | (rgba[d + 2] << 8) | rgba[d + 3]) >>> 0);
     idxBuf[i] = baseIdx.get(key);
@@ -2147,6 +2290,7 @@ function orderPaletteAdjacency(rgba, width, height, colours, use2Opt = false) {
 }
 
 function buildForms(rgba, width, height) {
+  _palPoolIdx = 0;
   const { opaque, grey, colours } = analyzeImage(rgba);
   const forms = [];
 
@@ -2219,7 +2363,9 @@ function buildForms(rgba, width, height) {
   let samples;
   if (ct === 6) samples = rgba;
   else {
-    samples = new Uint8Array(n * bpp);
+    const sLen = n * bpp;
+    if (_nonPalSamples === null || _nonPalSamples.length < sLen) _nonPalSamples = new Uint8Array(sLen);
+    samples = _nonPalSamples.subarray(0, sLen);
     if (ct === 0) for (let i = 0, d = 0; i < n; i++, d += 4) samples[i] = rgba[d];
     else if (ct === 4) for (let i = 0, s = 0, d = 0; i < n; i++, s += 2, d += 4) { samples[s] = rgba[d]; samples[s + 1] = rgba[d + 3]; }
     else for (let i = 0, s = 0, d = 0; i < n; i++, s += 3, d += 4) { samples[s] = rgba[d]; samples[s + 1] = rgba[d + 1]; samples[s + 2] = rgba[d + 2]; }
@@ -2232,9 +2378,127 @@ function buildForms(rgba, width, height) {
 // 4. Fast Precomputed 5-Filter Bank + Two-Stage Boundary-Snapped Strip Optimizer
 // ============================================================================
 
+let _all5Cap = 0;
+let _all5Bufs = null;
+let _scrCap = 0;
+let _scrRawA = null, _scrRawB = null, _scrTmp = null;
+const _pairsSeen = new Uint32Array(65536);
+let _pairsStamp = 0;
+
+function ensureScratchRaw(total) {
+  if (total > _scrCap) {
+    _scrCap = total;
+    _scrRawA = new Uint8Array(total);
+    _scrRawB = new Uint8Array(total);
+    _scrTmp = new Uint8Array(total);
+  }
+}
+
+function extractFilters(raw, height, rowBytes) {
+  const f = new Uint8Array(height);
+  for (let y = 0; y < height; y++) f[y] = raw[y * rowBytes];
+  return f;
+}
+
+function makeUniformFilters(height, t) {
+  const f = new Uint8Array(height);
+  if (t !== 0) f.fill(t);
+  return f;
+}
+
+function assembleFromAll5(all5, filters, height, rowBytes, out) {
+  for (let y = 0; y < height; y++) {
+    const off = y * rowBytes;
+    out.set(all5[filters[y]].subarray(off, off + rowBytes), off);
+  }
+  return out;
+}
+
+function filterSamplesWithMap(samples, width, height, bpp, filters, out) {
+  const stride = width * bpp, rowBytes = stride + 1;
+  for (let y = 0; y < height; y++) {
+    const ft = filters[y];
+    const off = y * rowBytes, curOff = y * stride, prevOff = curOff - stride, dst = off + 1;
+    out[off] = ft;
+    if (ft === 0) {
+      out.set(samples.subarray(curOff, curOff + stride), dst);
+    } else if (ft === 1) {
+      for (let i = 0; i < bpp; i++) out[dst + i] = samples[curOff + i];
+      for (let i = bpp; i < stride; i++) out[dst + i] = samples[curOff + i] - samples[curOff + i - bpp];
+    } else if (ft === 2) {
+      if (y === 0) out.set(samples.subarray(curOff, curOff + stride), dst);
+      else for (let i = 0; i < stride; i++) out[dst + i] = samples[curOff + i] - samples[prevOff + i];
+    } else if (ft === 3) {
+      if (y === 0) {
+        for (let i = 0; i < bpp; i++) out[dst + i] = samples[curOff + i];
+        for (let i = bpp; i < stride; i++) out[dst + i] = samples[curOff + i] - (samples[curOff + i - bpp] >> 1);
+      } else {
+        for (let i = 0; i < bpp; i++) out[dst + i] = samples[curOff + i] - (samples[prevOff + i] >> 1);
+        for (let i = bpp; i < stride; i++) out[dst + i] = samples[curOff + i] - ((samples[curOff + i - bpp] + samples[prevOff + i]) >> 1);
+      }
+    } else {
+      if (y === 0) {
+        for (let i = 0; i < bpp; i++) out[dst + i] = samples[curOff + i];
+        for (let i = bpp; i < stride; i++) out[dst + i] = samples[curOff + i] - samples[curOff + i - bpp];
+      } else {
+        for (let i = 0; i < bpp; i++) out[dst + i] = samples[curOff + i] - samples[prevOff + i];
+        for (let i = bpp; i < stride; i++) {
+          out[dst + i] = samples[curOff + i] - paeth(samples[curOff + i - bpp], samples[prevOff + i], samples[prevOff + i - bpp]);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function unfilterToSamples(raw, width, height, bpp, outSamples) {
+  const stride = width * bpp, rowBytes = stride + 1;
+  for (let y = 0; y < height; y++) {
+    const src = y * rowBytes;
+    const ft = raw[src];
+    const r0 = src + 1;
+    const o = y * stride;
+    const p = o - stride;
+    if (ft === 0) {
+      outSamples.set(raw.subarray(r0, r0 + stride), o);
+    } else if (ft === 1) {
+      for (let i = 0; i < bpp; i++) outSamples[o + i] = raw[r0 + i];
+      for (let i = bpp; i < stride; i++) outSamples[o + i] = raw[r0 + i] + outSamples[o + i - bpp];
+    } else if (ft === 2) {
+      if (y === 0) outSamples.set(raw.subarray(r0, r0 + stride), o);
+      else for (let i = 0; i < stride; i++) outSamples[o + i] = raw[r0 + i] + outSamples[p + i];
+    } else if (ft === 3) {
+      for (let i = 0; i < stride; i++) {
+        const a = i >= bpp ? outSamples[o + i - bpp] : 0;
+        const b = y > 0 ? outSamples[p + i] : 0;
+        outSamples[o + i] = raw[r0 + i] + ((a + b) >> 1);
+      }
+    } else {
+      for (let i = 0; i < stride; i++) {
+        const a = i >= bpp ? outSamples[o + i - bpp] : 0;
+        const b = y > 0 ? outSamples[p + i] : 0;
+        const c = y > 0 && i >= bpp ? outSamples[p + i - bpp] : 0;
+        outSamples[o + i] = raw[r0 + i] + paeth(a, b, c);
+      }
+    }
+  }
+  return outSamples;
+}
+
 function precomputeAll5Filters(samples, width, height, bpp) {
   const stride = width * bpp, rowBytes = stride + 1, total = height * rowBytes;
-  const f0 = new Uint8Array(total), f1 = new Uint8Array(total), f2 = new Uint8Array(total), f3 = new Uint8Array(total), f4 = new Uint8Array(total);
+  if (_all5Bufs === null || total > _all5Cap) {
+    _all5Cap = total;
+    _all5Bufs = [
+      new Uint8Array(total), new Uint8Array(total), new Uint8Array(total),
+      new Uint8Array(total), new Uint8Array(total),
+    ];
+  }
+  const f0 = _all5Bufs[0].subarray(0, total);
+  const f1 = _all5Bufs[1].subarray(0, total);
+  const f2 = _all5Bufs[2].subarray(0, total);
+  const f3 = _all5Bufs[3].subarray(0, total);
+  const f4 = _all5Bufs[4].subarray(0, total);
   for (let y = 0; y < height; y++) {
     const off = y * rowBytes, curOff = y * stride, prevOff = curOff - stride, dst = off + 1;
     f0[off] = 0; f1[off] = 1; f2[off] = 2; f3[off] = 3; f4[off] = 4;
@@ -2262,8 +2526,7 @@ function precomputeAll5Filters(samples, width, height, bpp) {
   return [f0, f1, f2, f3, f4];
 }
 
-function buildMinsum(all5, height, rowBytes) {
-  const raw = new Uint8Array(height * rowBytes);
+function buildMinsum(all5, height, rowBytes, raw) {
   for (let y = 0; y < height; y++) {
     const off = y * rowBytes;
     let bestT = 0, bestS = Infinity;
@@ -2277,15 +2540,14 @@ function buildMinsum(all5, height, rowBytes) {
   return raw;
 }
 
-function buildPairs(all5, height, rowBytes) {
-  const raw = new Uint8Array(height * rowBytes);
-  const seen = new Uint32Array(65536);
-  let stamp = 0;
+function buildPairs(all5, height, rowBytes, raw) {
+  const seen = _pairsSeen;
+  if (_pairsStamp > 0x70000000) { seen.fill(0); _pairsStamp = 0; }
   for (let y = 0; y < height; y++) {
     const off = y * rowBytes;
     let bestT = 0, bestC = Infinity;
     for (let t = 0; t < 5; t++) {
-      const f = all5[t]; stamp++; let c = 0;
+      const f = all5[t]; const stamp = ++_pairsStamp; let c = 0;
       for (let i = off + 2, end = off + rowBytes; i < end; i++) {
         const p = (f[i - 1] << 8) | f[i];
         if (seen[p] !== stamp) { seen[p] = stamp; c++; }
@@ -2297,13 +2559,12 @@ function buildPairs(all5, height, rowBytes) {
   return raw;
 }
 
-function buildRowBrute(all5, height, rowBytes, dictSize, level, strat, hystBytes) {
-  const raw = new Uint8Array(height * rowBytes);
+function buildRowBrute(all5, height, rowBytes, dictSize, level, strat, hystBytes, raw) {
   let prevT = -1;
   for (let y = 0; y < height; y++) {
     const off = y * rowBytes;
     const before = raw.subarray(Math.max(0, off - dictSize), off);
-    const opt = before.length ? { level, memLevel: 8, strategy: strat, dictionary: before } : { level, memLevel: 8, strategy: strat };
+    const opt = before.length ? { level, memLevel: 8, strategy: strat, dictionary: before, chunkSize: 2048 } : { level, memLevel: 8, strategy: strat, chunkSize: 2048 };
     let bestT = 0, bestScore = Infinity;
     for (let t = 0; t < 5; t++) {
       const sz = deflateSync(all5[t].subarray(off, off + rowBytes), opt).length + (prevT !== -1 && t !== prevT ? hystBytes : 0);
@@ -2315,16 +2576,15 @@ function buildRowBrute(all5, height, rowBytes, dictSize, level, strat, hystBytes
   return raw;
 }
 
-// Fast Pass 1 only: uniform strips at level 2/3 with 16KB dict
-function buildStripCoarse(all5, height, rowBytes, stripH, strat, fastMode) {
-  const raw = new Uint8Array(height * rowBytes);
+// Fast Pass 1 only: uniform strips at level 2/3 with 16KB dict (writes into scratch raw)
+function buildStripCoarse(all5, height, rowBytes, stripH, strat, fastMode, raw) {
   const filters = new Uint8Array(height);
   const lv = fastMode ? 2 : 3;
   for (let y = 0; y < height; y += stripH) {
     const rows = Math.min(stripH, height - y);
     const off = y * rowBytes, len = rows * rowBytes;
     const before = raw.subarray(Math.max(0, off - 16384), off);
-    const opt = before.length ? { level: lv, memLevel: 8, strategy: strat, dictionary: before } : { level: lv, memLevel: 8, strategy: strat };
+    const opt = before.length ? { level: lv, memLevel: 8, strategy: strat, dictionary: before, chunkSize: 8192 } : { level: lv, memLevel: 8, strategy: strat, chunkSize: 8192 };
     let bestT = 0, bestSz = Infinity;
     for (let t = 0; t < 5; t++) {
       const sz = deflateSync(all5[t].subarray(off, off + len), opt).length;
@@ -2333,7 +2593,7 @@ function buildStripCoarse(all5, height, rowBytes, stripH, strat, fastMode) {
     raw.set(all5[bestT].subarray(off, off + len), off);
     for (let r = 0; r < rows; r++) filters[y + r] = bestT;
   }
-  return { raw, filters, stripH, strat };
+  return { filters, stripH, strat };
 }
 
 // Stage 2: Exact 1-row boundary snapping + pure-band filter re-pick (run ONLY on top strip winners!)
@@ -2366,7 +2626,7 @@ function refineStripBands(all5, height, rowBytes, raw, filters, stripH, strat) {
       const hi = Math.min(y1 - 1, y + searchHalf);
       if (lo > hi) continue;
 
-      const tmp = new Uint8Array((y1 - y0) * rowBytes);
+      const tmp = _scrTmp.subarray(0, (y1 - y0) * rowBytes);
       const before = raw.subarray(Math.max(0, y0 * rowBytes - 32768), y0 * rowBytes);
       const optC = before.length ? { level: 3, memLevel: 8, strategy: strat, dictionary: before } : { level: 3, memLevel: 8, strategy: strat };
       const optF = before.length ? { level: 4, memLevel: 8, strategy: strat, dictionary: before } : { level: 4, memLevel: 8, strategy: strat };
@@ -2410,7 +2670,7 @@ function refineStripBands(all5, height, rowBytes, raw, filters, stripH, strat) {
       const B = bands[b];
       if (B.y1 - B.y0 > 200) continue;
       const y0 = Math.max(0, B.y0 - 8), y1 = Math.min(height, B.y1 + 8);
-      const tmp = new Uint8Array((y1 - y0) * rowBytes);
+      const tmp = _scrTmp.subarray(0, (y1 - y0) * rowBytes);
       const before = raw.subarray(Math.max(0, y0 * rowBytes - 32768), y0 * rowBytes);
       const opt = before.length ? { level: 3, memLevel: 8, strategy: strat, dictionary: before } : { level: 3, memLevel: 8, strategy: strat };
       let bestF = B.f, bestSz = Infinity;
@@ -2513,9 +2773,8 @@ function extractContentTransitionSplits(raw, height, rowBytes) {
   return out;
 }
 
-function buildBigEntFast(all5, height, rowBytes, bpp) {
+function buildBigEntFast(all5, height, rowBytes, bpp, raw) {
   const stride = rowBytes - 1;
-  const raw = new Uint8Array(height * rowBytes);
   const W = new Float64Array(256), c256 = new Int32Array(256), bestC = new Int32Array(256);
   const hyst = 16 * Math.sqrt(bpp);
   let Wtot = 0, prevT = -1;
@@ -2548,9 +2807,55 @@ function rowSignedSum(buf, off, rowBytes) {
   return s;
 }
 
+// Stage 3: 12-row local-search segment refinement + boundary snap (zero extra allocations)
+function localSearchRefine(all5, height, rowBytes, raw, filters, segH, strat) {
+  let changes = 0;
+  const sums = new Int32Array(5);
+  const order = new Int32Array(5);
+  for (let y = 0; y < height; y += segH) {
+    const yEnd = Math.min(height, y + segH);
+    const y0 = Math.max(0, y - 8), y1 = Math.min(height, yEnd + 8);
+    const sub = _scrTmp.subarray(0, (y1 - y0) * rowBytes);
+    const before = raw.subarray(Math.max(0, y0 * rowBytes - 32768), y0 * rowBytes);
+    const opt = before.length ? { level: 3, memLevel: 8, strategy: strat, dictionary: before, chunkSize: 8192 } : { level: 3, memLevel: 8, strategy: strat, chunkSize: 8192 };
+    sub.set(raw.subarray(y0 * rowBytes, y1 * rowBytes), 0);
+    const curSz = deflateSync(sub, opt).length;
+    for (let t = 0; t < 5; t++) {
+      let s = 0;
+      for (let r = y; r < yEnd; r++) s += rowSignedSum(all5[t], r * rowBytes, rowBytes);
+      sums[t] = s; order[t] = t;
+    }
+    for (let i = 1; i < 5; i++) {
+      const ti = order[i], si = sums[ti]; let j = i - 1;
+      while (j >= 0 && sums[order[j]] > si) { order[j + 1] = order[j]; j--; }
+      order[j + 1] = ti;
+    }
+    let bestF = -1, bestSz = curSz - 2, tried = 0;
+    for (let k = 0; k < 5 && tried < 2; k++) {
+      const t = order[k];
+      let allSame = true;
+      for (let r = y; r < yEnd; r++) if (filters[r] !== t) { allSame = false; break; }
+      if (allSame) continue;
+      tried++;
+      if (y > y0) sub.set(raw.subarray(y0 * rowBytes, y * rowBytes), 0);
+      sub.set(all5[t].subarray(y * rowBytes, yEnd * rowBytes), (y - y0) * rowBytes);
+      if (y1 > yEnd) sub.set(raw.subarray(yEnd * rowBytes, y1 * rowBytes), (yEnd - y0) * rowBytes);
+      const sz = deflateSync(sub, opt).length;
+      if (sz < bestSz) { bestSz = sz; bestF = t; }
+    }
+    if (bestF !== -1) {
+      changes++;
+      raw.set(all5[bestF].subarray(y * rowBytes, yEnd * rowBytes), y * rowBytes);
+      for (let r = y; r < yEnd; r++) filters[r] = bestF;
+    }
+  }
+  if (changes > 0) refineStripBands(all5, height, rowBytes, raw, filters, segH, strat);
+  return changes;
+}
+
 // Neon #2: 1-row boundary override at sharp horizontal edges without breaking filter bands
-function apply1RowBoundaryOverride(all5, height, rowBytes, raw) {
-  let out = null;
+function apply1RowBoundaryOverride(all5, height, rowBytes, raw, outRaw) {
+  let changed = false;
   for (let y = 1; y < height; y++) {
     const off = y * rowBytes, curF = raw[off];
     if (curF < 2) continue;
@@ -2559,16 +2864,16 @@ function apply1RowBoundaryOverride(all5, height, rowBytes, raw) {
     const s1 = rowSignedSum(all5[1], off, rowBytes);
     const bestLowF = s0 <= s1 ? 0 : 1, bestLowS = s0 <= s1 ? s0 : s1;
     if (sCur > 1.75 * bestLowS && sCur - bestLowS > 128) {
-      if (out === null) out = raw.slice();
-      out.set(all5[bestLowF].subarray(off, off + rowBytes), off);
+      if (!changed) { outRaw.set(raw); changed = true; }
+      outRaw.set(all5[bestLowF].subarray(off, off + rowBytes), off);
     }
   }
-  return out;
+  return changed ? outRaw : null;
 }
 
 // Neon #4: Alpha shadow-zone Sub (1) / Up (2) preference on ct=6
-function applyAlphaShadowFilter(all5, rgba, width, height, rowBytes, raw) {
-  let out = null;
+function applyAlphaShadowFilter(all5, rgba, width, height, rowBytes, raw, outRaw) {
+  let changed = false;
   for (let y = 0; y < height; y++) {
     let op = 0, sh = 0;
     for (let x = 0, d = y * width * 4; x < width; x++, d += 4) {
@@ -2582,11 +2887,11 @@ function applyAlphaShadowFilter(all5, rgba, width, height, rowBytes, raw) {
     const s2 = rowSignedSum(all5[2], off, rowBytes);
     const bestF = s1 <= s2 ? 1 : 2;
     if (raw[off] !== bestF) {
-      if (out === null) out = raw.slice();
-      out.set(all5[bestF].subarray(off, off + rowBytes), off);
+      if (!changed) { outRaw.set(raw); changed = true; }
+      outRaw.set(all5[bestF].subarray(off, off + rowBytes), off);
     }
   }
-  return out;
+  return changed ? outRaw : null;
 }
 
 function extractFilterBandSplits(raw, height, rowBytes, bpp) {
@@ -2652,26 +2957,27 @@ function screenImage(rgba, width, height) {
   const forms = buildForms(rgba, width, height);
   const topCands = [];
   let bestF0Cand = null;
+  let lastForm = null;
+  let lastAll5 = null;
 
-  function sameFilterMap(a, b, rowBytes) {
+  function sameFilterArr(a, b) {
     if (a.length !== b.length) return false;
-    for (let off = 0; off < a.length; off += rowBytes) if (a[off] !== b[off]) return false;
+    for (let y = 0; y < a.length; y++) if (a[y] !== b[y]) return false;
     return true;
   }
 
-  function consider(form, raw, oh, scrBytes) {
-    const rb = width * form.bpp + 1;
+  function consider(form, filters, oh, scrBytes) {
     for (let i = 0; i < topCands.length; i++) {
-      if (topCands[i].form === form && sameFilterMap(topCands[i].raw, raw, rb)) {
+      if (topCands[i].form === form && sameFilterArr(topCands[i].filters, filters)) {
         if (scrBytes < topCands[i].scrBytes) {
-          topCands[i] = { form, raw, oh, scrBytes };
+          topCands[i] = { form, filters, oh, scrBytes };
           topCands.sort((a, b) => a.scrBytes - b.scrBytes);
         }
         return;
       }
     }
     if (topCands.length < 4 || scrBytes < topCands[topCands.length - 1].scrBytes) {
-      topCands.push({ form, raw, oh, scrBytes });
+      topCands.push({ form, filters, oh, scrBytes });
       topCands.sort((a, b) => a.scrBytes - b.scrBytes);
       if (topCands.length > 4) topCands.pop();
     }
@@ -2681,90 +2987,103 @@ function screenImage(rgba, width, height) {
     const form = forms[fi];
     const oh = chunkOverhead(form);
     const rowBytes = width * form.bpp + 1;
+    const total = height * rowBytes;
+    ensureScratchRaw(total);
+    const rawA = _scrRawA.subarray(0, total);
+    const rawB = _scrRawB.subarray(0, total);
 
     if (form.isPalette) {
       const all5 = precomputeAll5Filters(form.samples, width, height, 1);
+      lastForm = form; lastAll5 = all5;
       const flts = form.tryAdaptive ? (form.greyPal ? [0, 1, 2] : [0, 1, 2, 3, 4]) : [0, 1];
       for (let ti = 0; ti < flts.length; ti++) {
         const t = flts[ti];
         const z = deflateSync(all5[t], { level: 5, memLevel: 8 });
         const sc = z.length + oh;
-        if (t === 0 && (bestF0Cand === null || sc < bestF0Cand.scrBytes)) bestF0Cand = { form, raw: all5[0], oh, scrBytes: sc };
-        consider(form, all5[t], oh, sc);
+        const fArr = makeUniformFilters(height, t);
+        if (t === 0 && (bestF0Cand === null || sc < bestF0Cand.scrBytes)) bestF0Cand = { form, filters: fArr, oh, scrBytes: sc };
+        consider(form, fArr, oh, sc);
       }
       if (form.tryAdaptive) {
-        const rawMinsum = buildMinsum(all5, height, rowBytes);
-        consider(form, rawMinsum, oh, deflateSync(rawMinsum, { level: 5, memLevel: 8 }).length + oh);
+        buildMinsum(all5, height, rowBytes, rawA);
+        consider(form, extractFilters(rawA, height, rowBytes), oh, deflateSync(rawA, { level: 5, memLevel: 8 }).length + oh);
         if (!form.greyPal) {
-          const rawPairs = buildPairs(all5, height, rowBytes);
-          consider(form, rawPairs, oh, deflateSync(rawPairs, { level: 5, memLevel: 8 }).length + oh);
+          buildPairs(all5, height, rowBytes, rawA);
+          consider(form, extractFilters(rawA, height, rowBytes), oh, deflateSync(rawA, { level: 5, memLevel: 8 }).length + oh);
         }
       }
       continue;
     }
 
     const all5 = precomputeAll5Filters(form.samples, width, height, form.bpp);
+    lastForm = form; lastAll5 = all5;
     let f0Score = Infinity;
     let bestFastScore = Infinity;
     const f0Probe = deflateSync(all5[0], { level: 5, memLevel: 8 }).length + oh;
     f0Score = f0Probe;
     bestFastScore = f0Probe;
-    if (bestF0Cand === null || f0Probe < bestF0Cand.scrBytes) bestF0Cand = { form, raw: all5[0], oh, scrBytes: f0Probe };
-    consider(form, all5[0], oh, f0Probe);
-    const scrLv = f0Probe > 280000 ? 4 : 5;
+    const f0Arr = makeUniformFilters(height, 0);
+    if (bestF0Cand === null || f0Probe < bestF0Cand.scrBytes) bestF0Cand = { form, filters: f0Arr, oh, scrBytes: f0Probe };
+    consider(form, f0Arr, oh, f0Probe);
+    const scrLv = f0Probe > 600000 ? 3 : (f0Probe > 280000 ? 4 : 5);
     let f4Def = Infinity;
     for (let t = 1; t < 5; t++) {
       const z = deflateSync(all5[t], { level: scrLv, memLevel: 8 });
       const sc = z.length + oh;
       if (t === 4) f4Def = sc;
       if (sc < bestFastScore) bestFastScore = sc;
-      consider(form, all5[t], oh, sc);
+      consider(form, makeUniformFilters(height, t), oh, sc);
     }
     const f4Flt = deflateSync(all5[4], { level: scrLv, memLevel: 8, strategy: ZC.Z_FILTERED }).length + oh;
     const scrStrat = (f4Flt < f4Def && f4Flt <= bestFastScore * 1.02) ? ZC.Z_FILTERED : ZC.Z_DEFAULT_STRATEGY;
-    if (f4Flt < bestFastScore) { bestFastScore = f4Flt; consider(form, all5[4], oh, f4Flt); }
+    if (f4Flt < bestFastScore) { bestFastScore = f4Flt; consider(form, makeUniformFilters(height, 4), oh, f4Flt); }
     const scrOpt = { level: scrLv, memLevel: 8, strategy: scrStrat };
 
-    const rawMinsum = buildMinsum(all5, height, rowBytes);
-    const minsumScore = deflateSync(rawMinsum, scrOpt).length + oh;
+    buildMinsum(all5, height, rowBytes, rawA);
+    const minsumScore = deflateSync(rawA, scrOpt).length + oh;
     if (minsumScore < bestFastScore) bestFastScore = minsumScore;
-    consider(form, rawMinsum, oh, minsumScore);
+    consider(form, extractFilters(rawA, height, rowBytes), oh, minsumScore);
 
-    const rawPairs = buildPairs(all5, height, rowBytes);
-    const pairsScore = deflateSync(rawPairs, scrOpt).length + oh;
+    buildPairs(all5, height, rowBytes, rawA);
+    const pairsScore = deflateSync(rawA, scrOpt).length + oh;
     if (pairsScore < bestFastScore) bestFastScore = pairsScore;
-    consider(form, rawPairs, oh, pairsScore);
+    consider(form, extractFilters(rawA, height, rowBytes), oh, pairsScore);
 
-    if (form.bpp >= 3 || f0Probe > 60000) {
-      const rawBigEnt = buildBigEntFast(all5, height, rowBytes, form.bpp);
-      const beScore = deflateSync(rawBigEnt, scrOpt).length + oh;
+    const isHugePhoto = bestFastScore > 260000;
+    const isExtremePhoto = bestFastScore > 450000;
+    const isUltraPhoto = bestFastScore > 600000;
+
+    if (!isHugePhoto && (form.bpp >= 3 || f0Probe > 60000)) {
+      buildBigEntFast(all5, height, rowBytes, form.bpp, rawA);
+      const beScore = deflateSync(rawA, scrOpt).length + oh;
       if (beScore < bestFastScore) bestFastScore = beScore;
-      consider(form, rawBigEnt, oh, beScore);
+      consider(form, extractFilters(rawA, height, rowBytes), oh, beScore);
     }
 
     if (form.bpp <= 2) {
       const brLv = f0Probe <= 35000 ? 3 : 4;
-      const rawB1 = buildRowBrute(all5, height, rowBytes, 32768, brLv, ZC.Z_DEFAULT_STRATEGY, 3);
-      const b1Score = deflateSync(rawB1, scrOpt).length + oh;
+      const brDict = f0Probe <= 35000 ? 16384 : 32768;
+      buildRowBrute(all5, height, rowBytes, brDict, brLv, ZC.Z_DEFAULT_STRATEGY, 3, rawA);
+      const b1Score = deflateSync(rawA, scrOpt).length + oh;
       if (b1Score < bestFastScore) bestFastScore = b1Score;
-      consider(form, rawB1, oh, b1Score);
+      consider(form, extractFilters(rawA, height, rowBytes), oh, b1Score);
     }
 
-    const isHugePhoto = bestFastScore > 260000;
-    const stripSizes = isHugePhoto ? [24, 48]
-      : (f0Score < pairsScore ? [24, 32, 48, 64] : (form.bpp >= 3 ? [12, 24, 32, 48] : [24, 32, 48]));
+    const stripSizes = isUltraPhoto ? [64]
+      : (isExtremePhoto ? [32, 64]
+        : (isHugePhoto ? [24, 48]
+          : (form.bpp >= 3
+              ? (f0Score < pairsScore ? [16, 24, 32, 48] : [12, 24, 32, 48])
+              : (f0Score < pairsScore ? [24, 32, 48, 64] : [24, 32, 48]))));
     const coarseStrips = [];
     for (let si = 0; si < stripSizes.length; si++) {
-      const st = buildStripCoarse(all5, height, rowBytes, stripSizes[si], scrStrat, isHugePhoto);
+      const st = buildStripCoarse(all5, height, rowBytes, stripSizes[si], scrStrat, isHugePhoto, rawA);
       let dup = false;
       for (let pi = 0; pi < coarseStrips.length; pi++) {
-        const pf = coarseStrips[pi].filters;
-        let sameF = true;
-        for (let y = 0; y < height; y++) if (pf[y] !== st.filters[y]) { sameF = false; break; }
-        if (sameF) { dup = true; break; }
+        if (sameFilterArr(coarseStrips[pi].filters, st.filters)) { dup = true; break; }
       }
       if (dup) continue;
-      const z = deflateSync(st.raw, scrOpt);
+      const z = deflateSync(rawA, scrOpt);
       coarseStrips.push({ ...st, score: z.length + oh });
     }
     coarseStrips.sort((a, b) => a.score - b.score);
@@ -2775,59 +3094,96 @@ function screenImage(rgba, width, height) {
       if (ri > 0 && coarseStrips[ri].score > coarseStrips[0].score * 1.03) break;
       if (coarseStrips[ri].score > bestFastScore * refineGate) break;
       const cs = coarseStrips[ri];
-      const refined = refineStripBands(all5, height, rowBytes, cs.raw, cs.filters, cs.stripH, cs.strat);
-      const z = deflateSync(refined, scrOpt);
-      consider(form, refined, oh, z.length + oh);
+      if (isUltraPhoto) { consider(form, cs.filters, oh, cs.score); continue; }
+      if (isExtremePhoto) {
+        let nBands = 1;
+        for (let y = 1; y < height; y++) if (cs.filters[y] !== cs.filters[y - 1]) nBands++;
+        if (nBands > 12) { consider(form, cs.filters, oh, cs.score); continue; }
+      }
+      const fCopy = cs.filters.slice();
+      assembleFromAll5(all5, fCopy, height, rowBytes, rawA);
+      refineStripBands(all5, height, rowBytes, rawA, fCopy, cs.stripH, cs.strat);
+      const z = deflateSync(rawA, scrOpt);
+      consider(form, fCopy, oh, z.length + oh);
     }
 
     if (topCands.length > 0 && topCands[0].form === form) {
-      const ov = apply1RowBoundaryOverride(all5, height, rowBytes, topCands[0].raw);
-      if (ov !== null) consider(form, ov, oh, deflateSync(ov, scrOpt).length + oh);
-      if (form.colourType === 6) {
-        const sh = applyAlphaShadowFilter(all5, rgba, width, height, rowBytes, topCands[0].raw);
-        if (sh !== null) consider(form, sh, oh, deflateSync(sh, scrOpt).length + oh);
+      if ((form.bpp >= 3 || bestFastScore > 50000) && !isHugePhoto) {
+        const fLS = topCands[0].filters.slice();
+        assembleFromAll5(all5, fLS, height, rowBytes, rawA);
+        const segH = bestFastScore > 220000 ? 16 : 12;
+        if (localSearchRefine(all5, height, rowBytes, rawA, fLS, segH, scrStrat) > 0) {
+          consider(form, fLS, oh, deflateSync(rawA, scrOpt).length + oh);
+        }
+      }
+      if (!isExtremePhoto) {
+        assembleFromAll5(all5, topCands[0].filters, height, rowBytes, rawA);
+        const ov = apply1RowBoundaryOverride(all5, height, rowBytes, rawA, rawB);
+        if (ov !== null) consider(form, extractFilters(ov, height, rowBytes), oh, deflateSync(ov, scrOpt).length + oh);
+        if (form.colourType === 6) {
+          assembleFromAll5(all5, topCands[0].filters, height, rowBytes, rawA);
+          const sh = applyAlphaShadowFilter(all5, rgba, width, height, rowBytes, rawA, rawB);
+          if (sh !== null) consider(form, extractFilters(sh, height, rowBytes), oh, deflateSync(sh, scrOpt).length + oh);
+        }
       }
     }
   }
 
   if (bestF0Cand !== null && bestF0Cand.scrBytes <= topCands[0].scrBytes * 1.05) {
     let hasF0 = false;
-    for (let i = 0; i < topCands.length; i++) if (topCands[i].raw === bestF0Cand.raw) hasF0 = true;
+    for (let i = 0; i < topCands.length; i++) {
+      if (topCands[i].form === bestF0Cand.form && sameFilterArr(topCands[i].filters, bestF0Cand.filters)) hasF0 = true;
+    }
     if (!hasF0) topCands.push(bestF0Cand);
+  }
+
+  function buildCandRawInto(cand, out) {
+    const rb = width * cand.form.bpp + 1;
+    if (cand.form === lastForm && lastAll5 !== null) {
+      return assembleFromAll5(lastAll5, cand.filters, height, rb, out);
+    }
+    return filterSamplesWithMap(cand.form.samples, width, height, cand.form.bpp, cand.filters, out);
   }
 
   // Re-rank top candidates and track both best and structurally distinct runner-up (for Pass 2)
   const topScr = topCands[0].scrBytes;
-  const rerankLevel = topScr < 80000 ? 9 : (topScr > 240000 ? 5 : 6);
+  const isExtremeTop = topScr > 450000;
+  const rerankLevel = (topScr < 80000 || (topCands[0].form.bpp === 1 && topScr <= 190000)) ? 9 : (topScr > 240000 ? 5 : 6);
   const rerankMem = rerankLevel === 9 ? 9 : 8;
   const rerankFltLv = topScr > 240000 ? 5 : 6;
-  const rerankTol = topScr > 240000 ? 1.02 : 1.05;
+  const rerankTol = isExtremeTop ? 1.01 : (topScr > 240000 ? 1.02 : ((rerankLevel === 9 && topScr > 80000) ? 1.015 : 1.05));
+  const maxRerank = isExtremeTop ? 2 : topCands.length;
   const ranked = [];
-  for (let i = 0; i < topCands.length; i++) {
+  for (let i = 0; i < maxRerank; i++) {
     const c = topCands[i];
     if (i > 0 && c.scrBytes > topScr * rerankTol) continue;
-    const zd = deflateSync(c.raw, { level: rerankLevel, memLevel: rerankMem, strategy: ZC.Z_DEFAULT_STRATEGY });
-    const zf = deflateSync(c.raw, { level: rerankFltLv, memLevel: 8, strategy: ZC.Z_FILTERED });
+    const totalC = height * (width * c.form.bpp + 1);
+    ensureScratchRaw(totalC);
+    const cRaw = buildCandRawInto(c, _scrRawA.subarray(0, totalC));
+    const zd = deflateSync(cRaw, { level: rerankLevel, memLevel: rerankMem, strategy: ZC.Z_DEFAULT_STRATEGY });
+    const zf = deflateSync(cRaw, { level: rerankFltLv, memLevel: 8, strategy: ZC.Z_FILTERED });
     const locZ = zf.length < zd.length ? zf : zd;
     ranked.push({
       cand: c,
-      zStream: new Uint8Array(locZ.buffer, locZ.byteOffset, locZ.length),
+      zStream: new Uint8Array(locZ),
       totalBytes: locZ.length + c.oh,
     });
   }
   ranked.sort((a, b) => a.totalBytes - b.totalBytes);
   const bestR = ranked[0];
   const bestForm = { colourType: bestR.cand.form.colourType, bpp: bestR.cand.form.bpp, plte: bestR.cand.form.plte, trns: bestR.cand.form.trns };
-  const bestRaw = bestR.cand.raw;
+  const rb1 = width * bestForm.bpp + 1;
+  const bestRaw = buildCandRawInto(bestR.cand, new Uint8Array(height * rb1));
   const bestZStream = bestR.zStream;
   const bestOh = bestR.cand.oh;
   const bestTotalZ = bestR.totalBytes;
+  const isUniformF = (f) => { const f0 = f[0]; for (let y = 1; y < f.length; y++) if (f[y] !== f0) return false; return true; };
+  const bestUniform = isUniformF(bestR.cand.filters);
 
   // Keep structurally distinct runner-up within tol2 (freeing all other buffers immediately for low RSS)
   const zSize = bestZStream.length;
   const tol2 = zSize <= 100000 ? 1.025 : (zSize <= 200000 ? 1.018 : 1.012);
   let cand2 = null;
-  const rb1 = width * bestForm.bpp + 1;
   for (let i = 1; i < ranked.length; i++) {
     const r2 = ranked[i];
     if (r2.totalBytes > bestTotalZ * tol2) break;
@@ -2835,14 +3191,16 @@ function screenImage(rgba, width, height) {
     let diffRows = height;
     if (!diffForm) {
       diffRows = 0;
-      for (let y = 0; y < height; y++) if (r2.cand.raw[y * rb1] !== bestRaw[y * rb1]) diffRows++;
+      const f1 = bestR.cand.filters, f2 = r2.cand.filters;
+      for (let y = 0; y < height; y++) if (f2[y] !== f1[y]) diffRows++;
     }
     if (diffForm || diffRows >= Math.ceil(height * 0.08)) {
       let c2Raw = null, c2Filters = null;
-      if (diffForm) c2Raw = r2.cand.raw;
-      else {
-        c2Filters = new Uint8Array(height);
-        for (let y = 0; y < height; y++) c2Filters[y] = r2.cand.raw[y * rb1];
+      if (diffForm) {
+        const rb2 = width * r2.cand.form.bpp + 1;
+        c2Raw = buildCandRawInto(r2.cand, new Uint8Array(height * rb2));
+      } else {
+        c2Filters = r2.cand.filters;
       }
       cand2 = {
         form: { colourType: r2.cand.form.colourType, bpp: r2.cand.form.bpp, plte: r2.cand.form.plte, trns: r2.cand.form.trns },
@@ -2853,12 +3211,13 @@ function screenImage(rgba, width, height) {
         zStream: r2.zStream,
         totalBytes: r2.totalBytes,
         diffRows,
+        isUniform: isUniformF(r2.cand.filters),
       };
       break;
     }
   }
 
-  return { width, height, bestForm, bestRaw, bestZStream, bestOh, bestTotalZ, cand2 };
+  return { width, height, bestForm, bestRaw, bestZStream, bestOh, bestTotalZ, bestUniform, cand2 };
 }
 
 function getBaseZopfliBudget(bpp, colourType, zSize) {
@@ -2868,27 +3227,30 @@ function getBaseZopfliBudget(bpp, colourType, zSize) {
   }
   if (bpp === 2) return { I: 10, C: 256, B: 44 };
   if (bpp === 3) {
+    if (zSize > 550000) return { I: 5, C: 64, B: 22 };
     if (zSize > 320000) return { I: 6, C: 96, B: 30 };
     if (zSize > 200000) return { I: 8, C: 160, B: 38 };
     if (zSize > 80000) return { I: 12, C: 320, B: 48 };
     return { I: 9, C: 240, B: 44 };
   }
+  if (zSize > 550000) return { I: 5, C: 64, B: 22 };
+  if (zSize > 320000) return { I: 6, C: 96, B: 28 };
   if (zSize > 200000) return { I: 7, C: 128, B: 34 };
   if (zSize > 80000) return { I: 10, C: 288, B: 48 };
   return { I: 10, C: 288, B: 48 };
 }
 
 function estimatePhase1Work(bpp, colourType, zSize) {
-  if (bpp === 1) return colourType === 3 ? 70 : (zSize > 50000 ? 185 : 120);
-  if (bpp === 2) return 160;
-  if (bpp === 3) return zSize > 260000 ? 220 : 165;
-  return zSize > 260000 ? 240 : 200;
+  if (bpp === 1) return colourType === 3 ? 75 : (zSize > 50000 ? 250 : 140);
+  if (bpp === 2) return 180;
+  if (bpp === 3) return zSize > 450000 ? 340 : (zSize > 260000 ? 240 : 185);
+  return zSize > 450000 ? 380 : (zSize > 260000 ? 260 : 240);
 }
 
 function estimateZopfliWork(rawLen, zSize, I, C) {
   const rM = rawLen / 1000000;
   const zK = zSize / 1000;
-  return rM * (10.5 * I + 0.16 * C) + zK * (0.04 * I + 0.001 * C);
+  return rM * (7.8 * I + 0.18 * C) + zK * (0.14 * I + 0.004 * C) + (rM < 1.5 ? 50 : 0);
 }
 
 // ============================================================================
@@ -2897,7 +3259,9 @@ function estimateZopfliWork(rawLen, zSize, I, C) {
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const W_PASS1_CAP = 4400;
+const W_PASS1_CAP = 5520;
+const W_MAX = 5760;
+const W_PASS2_CAP = 320;
 
 const ids = readdirSync(INPUT_DIR).sort();
 const items = [];
@@ -2907,7 +3271,7 @@ let W_phase1 = 0;
 for (let i = 0; i < ids.length; i++) {
   const id = ids[i];
   const inputPath = join(INPUT_DIR, id, 'image.png');
-  const { width, height, rgba } = decodePng(new Uint8Array(readFileSync(inputPath)));
+  const { width, height, rgba } = decodePng(readFileReuse(inputPath));
   const screened = screenImage(rgba, width, height);
   const bpp = screened.bestForm.bpp;
   const ct = screened.bestForm.colourType;
@@ -2918,23 +3282,144 @@ for (let i = 0; i < ids.length; i++) {
   items.push({ id, ...screened, baseI: base.I, baseC: base.C, baseB: base.B, estWork: w1 });
 }
 
+// Release Phase 1 scratch buffers before Phase 2 DP allocations
+_fileBuf = null;
+_decRgba = null;
+_decSamples = null;
+_palPool = [];
+_adjIdxBuf = null;
+_nonPalSamples = null;
+_all5Bufs = null;
+_all5Cap = 0;
+_scrRawA = null;
+_scrRawB = null;
+_scrTmp = null;
+_scrCap = 0;
+
 // Deterministic Set-Level Governor (0% wall-clock, 100% order-permutation invariant)
 let totalPass1Work = 0;
 for (let i = 0; i < items.length; i++) totalPass1Work += items[i].estWork;
-const availPass1 = Math.max(800, W_PASS1_CAP - W_phase1);
+const availPass1 = Math.max(900, W_PASS1_CAP - W_phase1);
 const rho = totalPass1Work > availPass1 ? (availPass1 / totalPass1Work) : 1.0;
 
-// Phase 2: Pass 1 Zopfli with governed fixed budgets + immediate write & buffer release
+let W_pass1 = 0;
 for (let i = 0; i < items.length; i++) {
   const it = items[i];
-  const I = rho < 1.0 ? Math.max(6, Math.floor(it.baseI * Math.sqrt(rho))) : it.baseI;
-  const C = rho < 1.0 ? Math.max(72, Math.floor(it.baseC * rho)) : it.baseC;
-  const B = it.baseB;
+  it.p1I = rho < 1.0 ? Math.max(3, Math.floor(it.baseI * Math.pow(rho, 0.85))) : it.baseI;
+  it.p1C = rho < 1.0 ? Math.max(24, Math.floor(it.baseC * rho)) : it.baseC;
+  it.p1B = rho < 0.7 ? Math.max(12, Math.floor(it.baseB * rho)) : it.baseB;
+  it.p1Work = estimateZopfliWork(it.bestRaw.length, it.bestZStream.length, it.p1I, it.p1C);
+  it.jobA = null;
+  it.jobB = null;
+  W_pass1 += it.p1Work;
+}
+
+// Pass-2 Deterministic Scheduling (Job A: runner-up light Zopfli, Job B: weak-instance polish)
+let W_rem = Math.min(W_PASS2_CAP, W_MAX - (W_phase1 + W_pass1));
+if (W_rem > 60) {
+  const jobsA = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const c2 = it.cand2;
+    if (c2 === null) continue;
+    const zSize = it.bestZStream.length;
+    const tol2 = zSize <= 100000 ? 1.025 : (zSize <= 200000 ? 1.018 : 1.012);
+    const ratio = c2.totalBytes / it.bestTotalZ;
+    if (ratio > tol2) continue;
+    const macroDiff = (c2.form.colourType !== it.bestForm.colourType) || (it.bestUniform !== c2.isUniform);
+    if (!macroDiff && ratio > 1.005) continue;
+    const isBppSmall = c2.form.bpp <= 2;
+    const I2 = isBppSmall ? Math.max(8, Math.round(0.75 * it.p1I)) : Math.max(6, Math.round(0.60 * it.p1I));
+    const C2 = isBppSmall ? Math.round(0.80 * it.p1C) : Math.round(0.65 * it.p1C);
+    const B2 = it.p1B;
+    const rawLen2 = it.height * (it.width * c2.form.bpp + 1);
+    const wA = estimateZopfliWork(rawLen2, c2.zStream.length, I2, C2);
+    const structBonus = macroDiff ? 4.0 : 1.0;
+    const prio = (structBonus * Math.max(0.002, tol2 + 0.008 - ratio)) / Math.max(60, wA);
+    jobsA.push({ idx: i, I2, C2, B2, wA, prio, tieZ: it.bestTotalZ, tieC2: c2.totalBytes, tieRaw: rawLen2 });
+  }
+  jobsA.sort((a, b) => b.prio - a.prio || a.tieZ - b.tieZ || a.tieC2 - b.tieC2 || a.tieRaw - b.tieRaw);
+  let ranA = 0;
+  for (let j = 0; j < jobsA.length && ranA < 2; j++) {
+    const jb = jobsA[j];
+    if (jb.wA <= W_rem) {
+      items[jb.idx].jobA = jb;
+      W_rem -= jb.wA;
+      ranA++;
+    }
+  }
+  if (W_rem > 220) {
+    const jobsB = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.jobA !== null) continue;
+      const bpp = it.bestForm.bpp;
+      const zSize = it.bestZStream.length;
+      if (zSize < 60000) continue;
+      const rawLen = it.bestRaw.length;
+      const hardness = (zSize / rawLen) * Math.sqrt(bpp);
+      const IB = it.p1I + 4;
+      const CB = Math.round(it.p1C * 1.25);
+      const wB = estimateZopfliWork(rawLen, zSize, IB, CB);
+      jobsB.push({ idx: i, IB, CB, BB: it.p1B, wB, hardness, tieZ: it.bestTotalZ, tieRaw: rawLen });
+    }
+    jobsB.sort((a, b) => b.hardness - a.hardness || b.tieZ - a.tieZ || b.tieRaw - a.tieRaw);
+    let ranB = 0;
+    for (let j = 0; j < jobsB.length && ranB < 1; j++) {
+      const jb = jobsB[j];
+      if (jb.wB <= W_rem) {
+        items[jb.idx].jobB = jb;
+        W_rem -= jb.wB;
+        ranB++;
+      }
+    }
+  }
+}
+
+let _p2Samp = null, _p2Raw = null;
+
+// Phase 2: Pass 1 + scheduled Pass 2 per instance + immediate write & buffer release
+for (let i = 0; i < items.length; i++) {
+  const it = items[i];
   const rowBytes = it.width * it.bestForm.bpp + 1;
+  const useH6 = it.bestForm.bpp >= 3 && it.bestZStream.length <= 450000;
   const seedSplits = extractDualSeedSplits(it.bestRaw, it.height, rowBytes, it.bestForm.bpp);
-  const zopStream = zopfliDeflateZlib(it.bestRaw, it.bestForm.bpp, rowBytes, I, C, B, seedSplits);
-  const finalStream = zopStream.length < it.bestZStream.length ? zopStream : it.bestZStream;
-  const outPng = encodePng(it.width, it.height, it.bestForm.colourType, it.bestForm.plte, it.bestForm.trns, finalStream);
+  const zopStream = zopfliDeflateZlib(it.bestRaw, it.bestForm.bpp, rowBytes, it.p1I, it.p1C, it.p1B, seedSplits, useH6);
+  let winForm = it.bestForm;
+  let winStream = zopStream.length < it.bestZStream.length ? zopStream : it.bestZStream;
+  let winTotal = winStream.length + it.bestOh;
+
+  if (it.jobA !== null) {
+    const c2 = it.cand2;
+    const rb2 = it.width * c2.form.bpp + 1;
+    let raw2 = c2.raw;
+    if (!c2.diffForm) {
+      const sLen = it.width * it.height * it.bestForm.bpp;
+      const rLen = it.height * rb2;
+      if (_p2Samp === null || _p2Samp.length < sLen) _p2Samp = new Uint8Array(sLen);
+      if (_p2Raw === null || _p2Raw.length < rLen) _p2Raw = new Uint8Array(rLen);
+      unfilterToSamples(it.bestRaw, it.width, it.height, it.bestForm.bpp, _p2Samp.subarray(0, sLen));
+      raw2 = filterSamplesWithMap(_p2Samp.subarray(0, sLen), it.width, it.height, it.bestForm.bpp, c2.filters, _p2Raw.subarray(0, rLen));
+    }
+    const useH6_2 = c2.form.bpp >= 3 && c2.zStream.length <= 450000;
+    const seeds2 = extractDualSeedSplits(raw2, it.height, rb2, c2.form.bpp);
+    const zop2 = zopfliDeflateZlib(raw2, c2.form.bpp, rb2, it.jobA.I2, it.jobA.C2, it.jobA.B2, seeds2, useH6_2);
+    const best2 = zop2.length < c2.zStream.length ? zop2 : c2.zStream;
+    if (best2.length + c2.oh < winTotal) {
+      winForm = c2.form;
+      winStream = best2;
+      winTotal = best2.length + c2.oh;
+    }
+  } else if (it.jobB !== null) {
+    const cOnly = extractContentTransitionSplits(it.bestRaw, it.height, rowBytes);
+    const zopB = zopfliDeflateZlib(it.bestRaw, it.bestForm.bpp, rowBytes, it.jobB.IB, it.jobB.CB, it.jobB.BB, cOnly.length > 0 ? cOnly : null, useH6);
+    if (zopB.length + it.bestOh < winTotal) {
+      winStream = zopB;
+      winTotal = zopB.length + it.bestOh;
+    }
+  }
+
+  const outPng = encodePng(it.width, it.height, winForm.colourType, winForm.plte, winForm.trns, winStream);
   const outDir = join(OUTPUT_DIR, it.id);
   mkdirSync(outDir, { recursive: true });
   writeFileSync(join(outDir, 'image.png'), outPng);
