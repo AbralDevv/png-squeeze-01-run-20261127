@@ -24,13 +24,22 @@ How it squeezes:
 - Optimal-parsing deflate in the manner of zopfli, with a deterministic
   iteration budget (budgeted by work, never by the wall clock, so two runs
   write byte-identical output), and the smallest stream wins between the
-  zopfli-style encoder and zlib at levels 9, 6 and 5.
+  zopfli-style encoder and zlib at levels 9, 6 and 5. The optimal parse
+  runs in a bundled native N-API addon (`zopfli.c` → `zopfli.node`,
+  stripped, 96.5 KB, needs only glibc ≥ 2.14); if the addon cannot load,
+  the pure-JS zopfli in `main.ts` runs instead and the output is exactly
+  the v2.1 output.
+- Set-level deterministic governor: ultra-photo instances (re-rank stream
+  over 600 KB) skip the native pass when the set is ultra-heavy, or run
+  it at a reduced budget when they are rare, so every set stays inside
+  the CPU budget.
 
-Practice set (kit, 8 instances, 1280×720): **796,983 / 1,000,000**,
-against the house baseline fixed-paeth 1.0.0 at **420,399** (+89.6%).
-Per instance: i001 822,302 · i002 825,946 · i003 788,721 · i004 760,686 ·
-i005 824,596 · i006 784,333 · i007 777,430 · i008 791,848 — all 8 answered,
-deterministic across two runs.
+Practice set (kit, 8 instances, 1280×720): **801,428 / 1,000,000**,
+against the house baseline fixed-paeth 1.0.0 at **420,399** (+90.6%).
+Per instance: i001 824,517 · i002 833,985 · i003 791,124 · i004 765,282 ·
+i005 830,917 · i006 786,176 · i007 785,042 · i008 794,385 — all 8 answered,
+deterministic across two runs (grade-local, byte-identical
+result_sha256).
 
 Run: `node main.ts` (reads `/input/<id>/image.png`, writes
 `/output/<id>/image.png`; `MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR`
