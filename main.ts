@@ -598,13 +598,14 @@ function hash6(b0, b1, b2, b3, b4, b5) {
   return (Math.imul(v1 ^ Math.imul(v2, 0x9e3779b1), 0x1e35a7bd) >>> (32 - H4_BITS)) & H4_MASK;
 }
 
-let _runCap = 0, _runSame = null, _runSameBpp = null, _runSameRow = null;
+let _runCap = 0, _runSame = null, _runSameBpp = null, _runFwdBpp = null, _runSameRow = null;
 function computeRuns(data, start, end, bpp, rowBytes) {
   const len = end - start;
   if (len > _runCap) {
     _runCap = len;
     _runSame = new Uint16Array(len);
     _runSameBpp = new Uint16Array(len);
+    _runFwdBpp = new Uint16Array(len);
     _runSameRow = new Uint16Array(len);
   }
   const same = _runSame;
@@ -616,15 +617,20 @@ function computeRuns(data, start, end, bpp, rowBytes) {
     same[i] = r;
   }
   let sameBpp = EMPTY_U16;
+  let fwdBpp = EMPTY_U16;
   const hasSameBpp = bpp > 1;
   if (hasSameBpp) {
     sameBpp = _runSameBpp;
-    let rb = 0;
+    fwdBpp = _runFwdBpp;
+    let rb = 0, rf = 0;
     for (let i = len - 1; i >= 0; i--) {
       const p = start + i;
       if (p >= bpp && data[p] === data[p - bpp]) rb = rb < 520 ? rb + 1 : 520;
       else rb = 0;
       sameBpp[i] = rb;
+      if (i + bpp < len && data[p] === data[p + bpp]) rf = rf < 520 ? rf + 1 : 520;
+      else rf = 0;
+      fwdBpp[i] = rf;
     }
   }
   let sameRow = EMPTY_U16;
@@ -639,7 +645,7 @@ function computeRuns(data, start, end, bpp, rowBytes) {
       sameRow[i] = rr;
     }
   }
-  return { same, sameBpp, hasSameBpp, sameRow, hasSameRow };
+  return { same, sameBpp, fwdBpp, hasSameBpp, sameRow, hasSameRow };
 }
 
 const _lzHead = new Int32Array(H3_SIZE);
@@ -761,7 +767,7 @@ function estimateLZ77RangeBits(symLitLen, symDist, l, r) {
   return evalHistBits(spLeftLL, spLeftD, extra);
 }
 
-function findBestSplitPoint(symLitLen, symDist, l, r, candSeeds = null) {
+function findBestSplitPoint(symLitLen, symDist, l, r, candSeeds = null, data = null, symPos = null) {
   spBaseLL.fill(0); spBaseD.fill(0);
   let totalExtra = 0;
   for (let i = l; i < r; i++) {
@@ -837,17 +843,42 @@ function findBestSplitPoint(symLitLen, symDist, l, r, candSeeds = null) {
       if (c < bestCost) { bestCost = c; bestPos = p; }
     }
   }
+  // Snap bestPos to a run boundary (byte value change in filtered stream) if inside a constant run
+  if (data !== null && symPos !== null && bestPos > l + 40 && bestPos < r - 40) {
+    const bp = symPos[bestPos];
+    if (bp > 0 && bp < data.length && data[bp] === data[bp - 1]) {
+      let pL = bestPos - 1;
+      const minL = Math.max(l + 41, bestPos - 32);
+      while (pL > minL && symPos[pL] > 0 && data[symPos[pL]] === data[symPos[pL] - 1]) pL--;
+      let pR = bestPos + 1;
+      const maxR = Math.min(r - 41, bestPos + 32);
+      while (pR < maxR && symPos[pR] > 0 && data[symPos[pR]] === data[symPos[pR] - 1]) pR++;
+      let snapPos = -1, snapCost = 1e18;
+      if (symPos[pL] > 0 && data[symPos[pL]] !== data[symPos[pL] - 1]) {
+        const cL = estimateLZ77RangeBits(symLitLen, symDist, l, pL) + estimateLZ77RangeBits(symLitLen, symDist, pL, r);
+        snapPos = pL; snapCost = cL;
+      }
+      if (symPos[pR] > 0 && data[symPos[pR]] !== data[symPos[pR] - 1]) {
+        const cR = estimateLZ77RangeBits(symLitLen, symDist, l, pR) + estimateLZ77RangeBits(symLitLen, symDist, pR, r);
+        if (cR < snapCost) { snapPos = pR; snapCost = cR; }
+      }
+      if (snapPos !== -1 && snapCost <= bestCost + 32) {
+        bestPos = snapPos;
+        bestCost = snapCost;
+      }
+    }
+  }
   return { pos: bestPos, cost: bestCost, wholeCost };
 }
 
-function splitLZ77Blocks(symLitLen, symDist, numSyms, maxBlocks = 28, initialSplits = null, candSeeds = null) {
+function splitLZ77Blocks(symLitLen, symDist, numSyms, maxBlocks = 28, initialSplits = null, candSeeds = null, data = null, symPos = null) {
   if (numSyms < 160) return [0, numSyms];
   const splits = initialSplits !== null ? initialSplits.slice() : [0, numSyms];
   const done = new Set();
   const cache = new Map();
   // Evaluate an interval once: gain = wholeCost - bestSplitCost (-1 when the split fails the accept test).
   function evalInterval(l, r) {
-    const { pos, cost, wholeCost } = findBestSplitPoint(symLitLen, symDist, l, r, candSeeds);
+    const { pos, cost, wholeCost } = findBestSplitPoint(symLitLen, symDist, l, r, candSeeds, data, symPos);
     const gain = wholeCost - cost;
     if (cost < wholeCost - 20 && pos > l + 40 && pos < r - 40) return { pos, gain };
     return { pos, gain: -1 };
@@ -876,7 +907,7 @@ let _mcMCap = 0, _mcLen = null, _mcDist = null, _mcDSym = null;
 
 function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, useH6 = false) {
   const B = bEnd - bStart;
-  const { same, sameBpp, hasSameBpp, sameRow, hasSameRow } = computeRuns(data, bStart, bEnd, bpp, rowBytes);
+  const { same, sameBpp, fwdBpp, hasSameBpp, sameRow, hasSameRow } = computeRuns(data, bStart, bEnd, bpp, rowBytes);
   const { head3, prev3, head4, prev4, head2, prev2, headB, prevB, head6, prev6 } = st;
   const bppSym = DIST_TO_SYM[bpp];
   const rowSym = rowBytes <= WIN_SIZE ? DIST_TO_SYM[rowBytes] : 29;
@@ -936,8 +967,6 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, u
             prev6[pos & WIN_MASK] = head6[h6]; head6[h6] = pos;
           }
         }
-        const h2 = (255 << 8) | b0;
-        prev2[pos & WIN_MASK] = head2[h2]; head2[h2] = pos;
       }
       continue;
     }
@@ -952,8 +981,6 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, u
           const b3 = data[pos + 3];
           const h4 = hash4(b0, b1, b2, b3);
           prev4[pos & WIN_MASK] = head4[h4]; head4[h4] = pos;
-          const hb = ((255 << 8) ^ ((b0 * 31 + b1 * 17 + b2 * 7 + b3) & 0xff)) & 0xffff;
-          prevB[pos & WIN_MASK] = headB[hb]; headB[hb] = pos;
           if (useH6 && rem >= 6) {
             const h6 = hash6(b0, b1, b2, b3, data[pos + 4], data[pos + 5]);
             prev6[pos & WIN_MASK] = head6[h6]; head6[h6] = pos;
@@ -1028,9 +1055,10 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, u
         let useH2 = false, useHB = false;
         let p = head4[h4];
 
-        if (sHere >= 4 && sHere >= bestLen) {
-          const sKey = sHere > 255 ? 255 : sHere;
-          const h2 = (sKey << 8) | b0;
+        if (sHere >= 4 && sHere >= bestLen && sHere < maxLen && sHere <= 255) {
+          const n0 = data[pos + sHere];
+          const n1 = sHere + 1 < maxLen ? data[pos + sHere + 1] : 0;
+          const h2 = (Math.imul((sHere | (b0 << 8) | (n0 << 16) | (n1 << 24)), 0x1e35a7bd) >>> 16) & 0xffff;
           if (head2[h2] >= minPos) {
             let steps1 = 12;
             let scanEnd = data[pos + bestLen], scanEndM1 = data[pos + bestLen - 1];
@@ -1058,9 +1086,13 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, u
           }
         }
 
-        if (!useH2 && rowL < maxLen && bestLen < maxLen && hasSameBpp && sameBpp[i] >= bpp * 2 && sameBpp[i] >= bestLen) {
-          const sbKey = sameBpp[i] > 255 ? 255 : sameBpp[i];
-          const hb = ((sbKey << 8) ^ ((b0 * 31 + b1 * 17 + b2 * 7 + b3) & 0xff)) & 0xffff;
+        const fbRun = hasSameBpp && fwdBpp[i] >= bpp ? (fwdBpp[i] + bpp) : 0;
+        if (!useH2 && rowL < maxLen && bestLen < maxLen && fbRun >= bpp * 2 && fbRun < maxLen && fbRun <= 255 && fbRun >= bestLen) {
+          const n0 = data[pos + fbRun];
+          const n1 = fbRun + 1 < maxLen ? data[pos + fbRun + 1] : 0;
+          const v1 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+          const v2 = fbRun | (n0 << 8) | (n1 << 16);
+          const hb = (Math.imul(v1 ^ Math.imul(v2, 0x9e3779b1), 0x1e35a7bd) >>> 16) & 0xffff;
           if (headB[hb] >= minPos) {
             let stepsB = chainLimit > 20 ? 20 : (chainLimit >>> 2);
             let sEnd = data[pos + bestLen], sEndM1 = data[pos + bestLen - 1];
@@ -1090,15 +1122,14 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, u
 
         const doH6 = useH6 && maxLen >= 6 && !useH2 && !useHB && rowL < maxLen;
         if (bestLen < maxLen) {
-          let chain = useHB && chainLimit > 96 ? ((chainLimit * 3) >>> 2)
+          let chain = useHB ? chainLimit
             : (doH6 ? (bestLen >= 6 ? 0 : (chainLimit > 32 ? 32 : chainLimit)) : chainLimit);
           let scanEnd = data[pos + bestLen], scanEndM1 = data[pos + bestLen - 1];
           const chainArr = useH2 ? prev2 : (useHB ? prevB : prev4);
-          const lStart = (useH2 && sHere <= 255) ? sHere : 4;
           while (p >= minPos && chain-- > 0) {
             if (data[p + bestLen] === scanEnd && data[p + bestLen - 1] === scanEndM1 &&
                 data[p] === b0 && data[p + 1] === b1 && data[p + 2] === b2 && data[p + 3] === b3) {
-              let l = lStart;
+              let l = 4;
               while (l < maxLen && data[p + l] === data[pos + l]) l++;
               if (l > bestLen) {
                 bestLen = l;
@@ -1179,17 +1210,24 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st, u
 
     prev3[pos & WIN_MASK] = head3[h3];
     head3[h3] = pos;
-    if (sHere >= 3) {
-      const sKey = sHere > 255 ? 255 : sHere;
-      const h2 = (sKey << 8) | b0;
+    if (sHere >= 4 && sHere < maxLen && sHere <= 255) {
+      const n0 = data[pos + sHere];
+      const n1 = sHere + 1 < maxLen ? data[pos + sHere + 1] : 0;
+      const h2 = (Math.imul((sHere | (b0 << 8) | (n0 << 16) | (n1 << 24)), 0x1e35a7bd) >>> 16) & 0xffff;
       prev2[pos & WIN_MASK] = head2[h2];
       head2[h2] = pos;
     }
-    if (hasSameBpp && sameBpp[i] >= bpp * 2 && maxLen >= 4) {
-      const sbKey = sameBpp[i] > 255 ? 255 : sameBpp[i];
-      const hb = ((sbKey << 8) ^ ((b0 * 31 + b1 * 17 + b2 * 7 + data[pos + 3]) & 0xff)) & 0xffff;
-      prevB[pos & WIN_MASK] = headB[hb];
-      headB[hb] = pos;
+    if (hasSameBpp && fwdBpp[i] >= bpp && maxLen >= 4) {
+      const fb = fwdBpp[i] + bpp;
+      if (fb < maxLen && fb <= 255) {
+        const n0 = data[pos + fb];
+        const n1 = fb + 1 < maxLen ? data[pos + fb + 1] : 0;
+        const v1 = b0 | (b1 << 8) | (b2 << 16) | (data[pos + 3] << 24);
+        const v2 = fb | (n0 << 8) | (n1 << 16);
+        const hb = (Math.imul(v1 ^ Math.imul(v2, 0x9e3779b1), 0x1e35a7bd) >>> 16) & 0xffff;
+        prevB[pos & WIN_MASK] = headB[hb];
+        headB[hb] = pos;
+      }
     }
   }
   matchOff[B] = mCount;
@@ -1977,7 +2015,7 @@ function zopfliDeflateZlib(data, bpp, rowBytes, numIters, maxChain, maxBlocks, s
     if (cs.length > 0) candSymSeeds = cs;
   }
 
-  const symSplits = splitLZ77Blocks(lazy.symLitLen, lazy.symDist, lazy.numSyms, maxBlocks, null, candSymSeeds);
+  const symSplits = splitLZ77Blocks(lazy.symLitLen, lazy.symDist, lazy.numSyms, maxBlocks, null, candSymSeeds, data, lazy.symPos);
   // Embedded-band 2-cut isolation on any remaining large intervals (handles [A | B | A] gallery/UI bands)
   let added2Cut = true;
   while (added2Cut && symSplits.length - 1 + 2 <= maxBlocks) {
@@ -2335,7 +2373,7 @@ function buildForms(rgba, width, height) {
       const byAdj2 = orderPaletteAdjacency(rgba, width, height, colours, true);
       forms.push({ ...buildPaletteForm(rgba, byAdj2), isPalette: true, tryAdaptive: true, greyPal: false });
       return forms;
-    } else if (colours.length <= 180) {
+    } else if (colours.length <= 256) {
       // Grey ct=0 vs palette ct=3 crossover (gap-compacted luma + 2-opt adjacency)
       const byLuma = [...colours].sort((x, y) => {
         const tx = x.a === 255 ? 1 : 0, ty = y.a === 255 ? 1 : 0;
@@ -2773,11 +2811,12 @@ function rowSignedSum(buf, off, rowBytes) {
   return s;
 }
 
-// Stage 3: 12-row local-search segment refinement + boundary snap (zero extra allocations)
-function localSearchRefine(all5, height, rowBytes, raw, filters, segH, strat) {
+// Stage 3: local-search segment refinement + boundary snap (zero extra allocations)
+function localSearchRefine(all5, height, rowBytes, raw, filters, segH, strat, tryDirect0124 = false) {
   let changes = 0;
   const sums = new Int32Array(5);
   const order = new Int32Array(5);
+  const directFlts = [0, 1, 2, 4];
   for (let y = 0; y < height; y += segH) {
     const yEnd = Math.min(height, y + segH);
     const y0 = Math.max(0, y - 8), y1 = Math.min(height, yEnd + 8);
@@ -2786,28 +2825,43 @@ function localSearchRefine(all5, height, rowBytes, raw, filters, segH, strat) {
     const opt = before.length ? { level: 3, memLevel: 8, strategy: strat, dictionary: before, chunkSize: 8192 } : { level: 3, memLevel: 8, strategy: strat, chunkSize: 8192 };
     sub.set(raw.subarray(y0 * rowBytes, y1 * rowBytes), 0);
     const curSz = deflateSync(sub, opt).length;
-    for (let t = 0; t < 5; t++) {
-      let s = 0;
-      for (let r = y; r < yEnd; r++) s += rowSignedSum(all5[t], r * rowBytes, rowBytes);
-      sums[t] = s; order[t] = t;
-    }
-    for (let i = 1; i < 5; i++) {
-      const ti = order[i], si = sums[ti]; let j = i - 1;
-      while (j >= 0 && sums[order[j]] > si) { order[j + 1] = order[j]; j--; }
-      order[j + 1] = ti;
-    }
-    let bestF = -1, bestSz = curSz - 2, tried = 0;
-    for (let k = 0; k < 5 && tried < 2; k++) {
-      const t = order[k];
-      let allSame = true;
-      for (let r = y; r < yEnd; r++) if (filters[r] !== t) { allSame = false; break; }
-      if (allSame) continue;
-      tried++;
-      if (y > y0) sub.set(raw.subarray(y0 * rowBytes, y * rowBytes), 0);
-      sub.set(all5[t].subarray(y * rowBytes, yEnd * rowBytes), (y - y0) * rowBytes);
-      if (y1 > yEnd) sub.set(raw.subarray(yEnd * rowBytes, y1 * rowBytes), (yEnd - y0) * rowBytes);
-      const sz = deflateSync(sub, opt).length;
-      if (sz < bestSz) { bestSz = sz; bestF = t; }
+    let bestF = -1, bestSz = curSz - 2;
+    if (tryDirect0124) {
+      for (let k = 0; k < 4; k++) {
+        const t = directFlts[k];
+        let allSame = true;
+        for (let r = y; r < yEnd; r++) if (filters[r] !== t) { allSame = false; break; }
+        if (allSame) continue;
+        if (y > y0) sub.set(raw.subarray(y0 * rowBytes, y * rowBytes), 0);
+        sub.set(all5[t].subarray(y * rowBytes, yEnd * rowBytes), (y - y0) * rowBytes);
+        if (y1 > yEnd) sub.set(raw.subarray(yEnd * rowBytes, y1 * rowBytes), (yEnd - y0) * rowBytes);
+        const sz = deflateSync(sub, opt).length;
+        if (sz < bestSz) { bestSz = sz; bestF = t; }
+      }
+    } else {
+      for (let t = 0; t < 5; t++) {
+        let s = 0;
+        for (let r = y; r < yEnd; r++) s += rowSignedSum(all5[t], r * rowBytes, rowBytes);
+        sums[t] = s; order[t] = t;
+      }
+      for (let i = 1; i < 5; i++) {
+        const ti = order[i], si = sums[ti]; let j = i - 1;
+        while (j >= 0 && sums[order[j]] > si) { order[j + 1] = order[j]; j--; }
+        order[j + 1] = ti;
+      }
+      let tried = 0;
+      for (let k = 0; k < 5 && tried < 2; k++) {
+        const t = order[k];
+        let allSame = true;
+        for (let r = y; r < yEnd; r++) if (filters[r] !== t) { allSame = false; break; }
+        if (allSame) continue;
+        tried++;
+        if (y > y0) sub.set(raw.subarray(y0 * rowBytes, y * rowBytes), 0);
+        sub.set(all5[t].subarray(y * rowBytes, yEnd * rowBytes), (y - y0) * rowBytes);
+        if (y1 > yEnd) sub.set(raw.subarray(yEnd * rowBytes, y1 * rowBytes), (yEnd - y0) * rowBytes);
+        const sz = deflateSync(sub, opt).length;
+        if (sz < bestSz) { bestSz = sz; bestF = t; }
+      }
     }
     if (bestF !== -1) {
       changes++;
@@ -2817,6 +2871,38 @@ function localSearchRefine(all5, height, rowBytes, raw, filters, segH, strat) {
   }
   if (changes > 0) refineStripBands(all5, height, rowBytes, raw, filters, segH, strat);
   return changes;
+}
+
+// Identical-row Up (2) override: turns exact vertical row repeats into 0-runs (dist=1 instead of dist=rowBytes)
+function applyIdenticalRowUpOverride(all5, samples, width, height, bpp, rowBytes, raw, outRaw, requireNonConst) {
+  const stride = width * bpp;
+  let changed = false;
+  for (let y = 1; y < height; y++) {
+    const off = y * rowBytes;
+    if (raw[off] === 2) continue;
+    const o = y * stride, p = o - stride;
+    let eq = true;
+    for (let i = 0; i < stride; i++) {
+      if (samples[o + i] !== samples[p + i]) { eq = false; break; }
+    }
+    if (!eq) continue;
+    if (requireNonConst) {
+      let trans = 0;
+      for (let i = bpp; i < stride; i++) {
+        if (samples[o + i] !== samples[o + i - bpp]) { trans = 1; break; }
+      }
+      if (trans === 0) continue;
+    } else if (raw[off] === 0) {
+      let anyNonZero = false;
+      for (let i = 0; i < stride; i++) {
+        if (samples[o + i] !== 0) { anyNonZero = true; break; }
+      }
+      if (!anyNonZero) continue;
+    }
+    if (!changed) { outRaw.set(raw); changed = true; }
+    outRaw.set(all5[2].subarray(off, off + rowBytes), off);
+  }
+  return changed ? outRaw : null;
 }
 
 // Neon #2: 1-row boundary override at sharp horizontal edges without breaking filter bands
@@ -2961,7 +3047,7 @@ function screenImage(rgba, width, height) {
     if (form.isPalette) {
       const all5 = precomputeAll5Filters(form.samples, width, height, 1);
       lastForm = form; lastAll5 = all5;
-      const flts = form.tryAdaptive ? (form.greyPal ? [0, 1, 2] : [0, 1, 2, 3, 4]) : [0, 1];
+      const flts = form.tryAdaptive ? [0, 1, 2, 3, 4] : [0, 1];
       for (let ti = 0; ti < flts.length; ti++) {
         const t = flts[ti];
         const z = deflateSync(all5[t], { level: 5, memLevel: 8 });
@@ -2976,6 +3062,13 @@ function screenImage(rgba, width, height) {
         if (!form.greyPal) {
           buildPairs(all5, height, rowBytes, rawA);
           consider(form, extractFilters(rawA, height, rowBytes), oh, deflateSync(rawA, { level: 5, memLevel: 8 }).length + oh);
+        }
+      }
+      if (topCands.length > 0 && topCands[0].form === form) {
+        assembleFromAll5(all5, topCands[0].filters, height, rowBytes, rawA);
+        const upOv = applyIdenticalRowUpOverride(all5, form.samples, width, height, 1, rowBytes, rawA, rawB, true);
+        if (upOv !== null) {
+          consider(form, extractFilters(upOv, height, rowBytes), oh, deflateSync(upOv, { level: 5, memLevel: 8 }).length + oh);
         }
       }
       continue;
@@ -3077,8 +3170,8 @@ function screenImage(rgba, width, height) {
       if ((form.bpp >= 3 || bestFastScore > 50000) && bestFastScore <= 150000) {
         const fLS = topCands[0].filters.slice();
         assembleFromAll5(all5, fLS, height, rowBytes, rawA);
-        const segH = 12;
-        if (localSearchRefine(all5, height, rowBytes, rawA, fLS, segH, scrStrat) > 0) {
+        const segH = form.bpp >= 3 ? 8 : 12;
+        if (localSearchRefine(all5, height, rowBytes, rawA, fLS, segH, scrStrat, form.bpp >= 3) > 0) {
           consider(form, fLS, oh, deflateSync(rawA, scrOpt).length + oh);
         }
       }
@@ -3086,6 +3179,11 @@ function screenImage(rgba, width, height) {
         assembleFromAll5(all5, topCands[0].filters, height, rowBytes, rawA);
         const ov = apply1RowBoundaryOverride(all5, height, rowBytes, rawA, rawB);
         if (ov !== null) consider(form, extractFilters(ov, height, rowBytes), oh, deflateSync(ov, scrOpt).length + oh);
+        if (bestFastScore <= 150000) {
+          assembleFromAll5(all5, topCands[0].filters, height, rowBytes, rawA);
+          const upOv = applyIdenticalRowUpOverride(all5, form.samples, width, height, form.bpp, rowBytes, rawA, rawB, form.bpp === 1);
+          if (upOv !== null) consider(form, extractFilters(upOv, height, rowBytes), oh, deflateSync(upOv, scrOpt).length + oh);
+        }
         if (form.colourType === 6) {
           assembleFromAll5(all5, topCands[0].filters, height, rowBytes, rawA);
           const sh = applyAlphaShadowFilter(all5, rgba, width, height, rowBytes, rawA, rawB);
@@ -3150,8 +3248,8 @@ function screenImage(rgba, width, height) {
 
 function getBaseZopfliBudget(bpp, colourType, zSize) {
   if (bpp === 1) {
-    if (colourType === 3) return zSize < 30000 ? { I: 7, C: 160, B: 28 } : { I: 7, C: 160, B: 32 };
-    return zSize < 50000 ? { I: 7, C: 160, B: 28 } : { I: 7, C: 200, B: 32 };
+    if (colourType === 3) return zSize < 30000 ? { I: 12, C: 320, B: 28 } : { I: 12, C: 320, B: 32 };
+    return zSize < 50000 ? { I: 12, C: 320, B: 28 } : { I: 12, C: 320, B: 32 };
   }
   if (bpp === 2) return { I: 6, C: 128, B: 28 };
   if (bpp === 3) {
