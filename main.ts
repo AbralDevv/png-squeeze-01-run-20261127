@@ -451,7 +451,8 @@ function calcBlockDynamicBits(llFreq, dFreq, extraBits, outLLLens, outDLens, try
   buildLengthLimitedHuffman(llFreq, 286, 15, tmpLLLens);
   buildLengthLimitedHuffman(dFreq, 30, 15, tmpDLens);
   let dataBits1 = extraBits;
-  for (let i = 0; i < 286; i++) if (llFreq[i] > 0) dataBits1 += llFreq[i] * tmpLLLens[i];
+  let llBits1 = 0;
+  for (let i = 0; i < 286; i++) if (llFreq[i] > 0) { const b1 = llFreq[i] * tmpLLLens[i]; llBits1 += b1; dataBits1 += b1; }
   for (let i = 0; i < 30; i++) if (dFreq[i] > 0) dataBits1 += dFreq[i] * tmpDLens[i];
   let bestTotal = 3 + calcDynamicHeader(tmpLLLens, tmpDLens, false).bits + dataBits1;
   if (outLLLens) outLLLens.set(tmpLLLens);
@@ -486,6 +487,12 @@ function calcBlockDynamicBits(llFreq, dFreq, extraBits, outLLLens, outDLens, try
       if (totalBoth < bestTotal) {
         bestTotal = totalBoth;
         if (outLLLens) outLLLens.set(tmpLLLens2);
+        if (outDLens) outDLens.set(tmpDLens2);
+      }
+      const totalRawLLOptD = 3 + calcDynamicHeader(tmpLLLens, tmpDLens2, false).bits + extraBits + llBits1 + dBits2;
+      if (totalRawLLOptD < bestTotal) {
+        bestTotal = totalRawLLOptD;
+        if (outLLLens) outLLLens.set(tmpLLLens);
         if (outDLens) outDLens.set(tmpDLens2);
       }
     }
@@ -760,7 +767,7 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st) {
   const { head3, prev3, head4, prev4, head2, prev2 } = st;
   const bppSym = DIST_TO_SYM[bpp];
   const rowSym = rowBytes <= WIN_SIZE ? DIST_TO_SYM[rowBytes] : 29;
-  const h3Win = rowBytes * 2 + 64 > 8192 ? (rowBytes * 2 + 64 < WIN_SIZE ? rowBytes * 2 + 64 : WIN_SIZE) : 8192;
+  const h3Win = 32768;
 
   const matchOff = new Int32Array(B + 1);
   let cap = Math.max(4096, B * 2);
@@ -842,7 +849,7 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st) {
 
     if (bestLen < 3) {
       const minPos3 = pos > h3Win ? (pos - h3Win > minPos ? pos - h3Win : minPos) : minPos;
-      let p = head3[h3], steps3 = 28;
+      let p = head3[h3], steps3 = 36;
       while (p >= minPos3 && steps3-- > 0) {
         if (data[p] === b0 && data[p + 1] === b1 && data[p + 2] === b2) {
           let l = 3;
@@ -993,12 +1000,15 @@ function buildBlockMatchCache(data, bStart, bEnd, bpp, rowBytes, maxChain, st) {
   return { matchOff, matchLen, matchDist, matchDSym, run258, reach, peaks, nextPeakIdx, sameRow, hasSameRow };
 }
 
+const dpParetoMin = new Int32Array(4096);
+
 function dpForwardPass(
   data, bStart, subOff, subLen, bpp, rowBytes, subEndAbs,
   costs, pathLen, pathDist, litCost, lenCost, distSymCost,
   rowBeats, anyRowBeat, rowDCost, len258Cost,
   matchOff, matchLen, matchDist, matchDSym, run258, reach, peaks, nextPeakIdx, sameRow
 ) {
+  const denseMax = subLen <= 160000 ? 20 : 14;
   for (let i = 0; i < subLen; i++) {
     const ci = subOff + i;
     const c0 = costs[i];
@@ -1060,22 +1070,33 @@ function dpForwardPass(
       continue;
     }
 
+    const nMatch = mEnd - mStart;
+    const paretoOk = nMatch <= 4096;
+    if (paretoOk) {
+      let minDC = 0x7fffffff;
+      for (let k = mEnd - 1; k >= mStart; k--) {
+        dpParetoMin[k - mStart] = minDC;
+        const dcK = distSymCost[matchDSym[k]];
+        if (dcK < minDC) minDC = dcK;
+      }
+    }
     let prevL = 2;
     for (let k = mStart; k < mEnd; k++) {
       let eLen = matchLen[k];
       if (eLen > rem) eLen = rem;
       if (eLen <= prevL) break;
-      const eDist = matchDist[k];
       const ds = matchDSym[k];
+      if (paretoOk && dpParetoMin[k - mStart] <= distSymCost[ds]) continue;
+      const eDist = matchDist[k];
       const bc = c0 + distSymCost[ds];
 
-      if (eLen <= 14) {
+      if (eLen <= denseMax) {
         for (let l = prevL + 1; l <= eLen; l++) {
           const mc = bc + lenCost[l];
           if (mc < costs[i + l]) { costs[i + l] = mc; pathLen[i + l] = l; pathDist[i + l] = eDist; }
         }
       } else {
-        const denseEnd = prevL < 14 ? 14 : prevL;
+        const denseEnd = prevL < denseMax ? denseMax : prevL;
         for (let l = prevL + 1; l <= denseEnd; l++) {
           const mc = bc + lenCost[l];
           if (mc < costs[i + l]) { costs[i + l] = mc; pathLen[i + l] = l; pathDist[i + l] = eDist; }
@@ -1111,12 +1132,12 @@ function dpForwardPass(
         if (rL > prevL) {
           const rLim = rL < eLen ? rL : eLen;
           const rbc = c0 + rowDCost;
-          const rDense = rLim < 14 ? rLim : 14;
+          const rDense = rLim < denseMax ? rLim : denseMax;
           for (let l = prevL + 1; l <= rDense; l++) {
             const mc = rbc + lenCost[l];
             if (mc < costs[i + l]) { costs[i + l] = mc; pathLen[i + l] = l; pathDist[i + l] = rowBytes; }
           }
-          if (rLim > 14) {
+          if (rLim > denseMax) {
             const mcR = rbc + lenCost[rLim];
             if (mcR < costs[i + rLim]) { costs[i + rLim] = mcR; pathLen[i + rLim] = rLim; pathDist[i + rLim] = rowBytes; }
           }
@@ -1151,6 +1172,10 @@ function runOptimalDP(data, bStart, subOff, subLen, bpp, rowBytes, numIters, ini
   const effDFreq = new Float64Array(30);
   const curLLLens = new Uint8Array(286);
   const curDLens = new Uint8Array(30);
+  const pureLLFreq = new Int32Array(286);
+  const pureDFreq = new Int32Array(30);
+  const pureLLLens = new Uint8Array(286);
+  const pureDLens = new Uint8Array(30);
 
   let sumLL0 = 0, sumD0 = 0;
   for (let i = 0; i < 286; i++) { prevLLFreq[i] = bestLLFreq[i] = initLLFreq[i]; sumLL0 += initLLFreq[i]; }
@@ -1178,6 +1203,8 @@ function runOptimalDP(data, bStart, subOff, subLen, bpp, rowBytes, numIters, ini
   let rngS = (0x12345678 ^ subLen ^ (subOff << 3)) | 1;
   let noImprove = 0;
   let polishStage = 0;
+  let polishBitsBefore = 0;
+  let pureLiteralChecked = false;
 
   for (let iter = 0; iter < numIters; iter++) {
     costs.fill(INF);
@@ -1241,9 +1268,34 @@ function runOptimalDP(data, bStart, subOff, subLen, bpp, rowBytes, numIters, ini
       noImprove++;
     }
 
-    if (polishStage >= 1) break;
-    const enterPolish = (iter >= numIters - 2) || (iter >= 7 && noImprove >= 3);
+    let litSymCount = 0;
+    for (let i = 0; i < 256; i++) litSymCount += llFreq[i];
+    if (!pureLiteralChecked && cnt - litSymCount < cnt * 0.05) {
+      pureLiteralChecked = true;
+      pureLLFreq.fill(0);
+      for (let j = 0; j < subLen; j++) pureLLFreq[data[bStart + subOff + j]]++;
+      pureLLFreq[256] = 1;
+      pureDFreq.fill(0);
+      const pDyn = calcBlockDynamicBits(pureLLFreq, pureDFreq, 0, pureLLLens, pureDLens, true);
+      const pFix = calcBlockFixedBits(pureLLFreq, pureDFreq, 0);
+      const pBits = pDyn < pFix ? pDyn : pFix;
+      if (pBits < bestBits) {
+        bestBits = pBits; bestType = pDyn < pFix ? 2 : 1; bestCount = subLen;
+        bestLitLen = new Uint16Array(subLen);
+        bestDist = new Uint16Array(subLen);
+        for (let j = 0; j < subLen; j++) bestLitLen[j] = data[bStart + subOff + j];
+        bestLLLens.set(pureLLLens);
+        bestDLens.set(pureDLens);
+        for (let i = 0; i < 286; i++) bestLLFreq[i] = pureLLFreq[i];
+        for (let i = 0; i < 30; i++) bestDFreq[i] = pureDFreq[i];
+      }
+    }
+
+    if (polishStage >= 2) break;
+    const enterPolish = polishStage === 1 || (iter >= numIters - 2) || (iter >= 9 && noImprove >= 5);
     if (enterPolish && bestType === 2) {
+      if (polishStage === 1 && !(bestBits < polishBitsBefore)) break;
+      polishBitsBefore = bestBits;
       polishStage++;
       for (let i = 0; i < 256; i++) litCost[i] = (bestLLLens[i] > 0 ? bestLLLens[i] : 16) * SCALE;
       for (let l = 3; l <= 258; l++) {
@@ -1287,11 +1339,11 @@ function runOptimalDP(data, bStart, subOff, subLen, bpp, rowBytes, numIters, ini
       const logD = sumD > 0 ? Math.log2(sumD) : 5.0;
       for (let i = 0; i < 256; i++) {
         const f = effLLFreq[i];
-        litCost[i] = Math.round((f > 0 ? Math.max(0.5, logLL - Math.log2(f)) : logLL + 1.0) * SCALE);
+        litCost[i] = Math.round((f > 0 ? Math.max(0.5, logLL - Math.log2(f)) : logLL + 2.0) * SCALE);
       }
       for (let l = 3; l <= 258; l++) {
         const f = effLLFreq[LEN_TO_SYM[l]];
-        lenCost[l] = Math.round(((f > 0 ? Math.max(0.5, logLL - Math.log2(f)) : logLL + 1.0) + LEN_TO_EXTRA[l]) * SCALE);
+        lenCost[l] = Math.round(((f > 0 ? Math.max(0.5, logLL - Math.log2(f)) : logLL + 2.0) + LEN_TO_EXTRA[l]) * SCALE);
       }
       for (let d = 0; d < 30; d++) {
         const f = effDFreq[d];
