@@ -17,7 +17,11 @@ How it squeezes:
   every colour type) — no dependencies, Node 22 built-ins only.
 - Colour-type and palette reduction: flat screenshots collapse to a palette
   (or grey / grey+alpha), rich and alpha captures keep RGB/RGBA only where
-  the palette would not pay.
+  the palette would not pay. Flat palette images also screen multi-scanline
+  superstring palettes (Color-Invariant K=4 De Bruijn Sub+Up and K=2 Paired
+  Scanline Up) plus selective identical-row Up overrides; greyscale images
+  with anti-aliased UI/text over gradients automatically build monotonic
+  shadow-ramps assigned via Smooth-CC connected components.
 - Adaptive filtering: per-row filter trials plus boundary refinement, so
   flat areas, text edges, gradients and photo-like patches each get the
   filter that compresses best.
@@ -27,17 +31,16 @@ How it squeezes:
   zopfli-style encoder and zlib at levels 9, 6 and 5. The optimal parse
   runs in a bundled native N-API addon (`zopfli.c` → `zopfli.node`,
   stripped, 96.5 KB, needs only glibc ≥ 2.14); if the addon cannot load,
-  the pure-JS zopfli in `main.ts` runs instead and the output is exactly
-  the v2.1 output.
+  the pure-JS zopfli in `main.ts` runs instead.
 - Set-level deterministic governor: ultra-photo instances (re-rank stream
   over 600 KB) skip the native pass when the set is ultra-heavy, or run
   it at a reduced budget when they are rare, so every set stays inside
   the CPU budget.
 
-Practice set (kit, 8 instances, 1280×720): **801,428 / 1,000,000**,
-against the house baseline fixed-paeth 1.0.0 at **420,399** (+90.6%).
-Per instance: i001 824,517 · i002 833,985 · i003 791,124 · i004 765,282 ·
-i005 830,917 · i006 786,176 · i007 785,042 · i008 794,385 — all 8 answered,
+Practice set (kit, 8 instances, 1280×720): **818,708 / 1,000,000**,
+against the house baseline fixed-paeth 1.0.0 at **420,399** (+94.7%).
+Per instance: i001 907,288 · i002 833,985 · i003 791,124 · i004 786,895 ·
+i005 864,769 · i006 786,176 · i007 785,042 · i008 794,385 — all 8 answered,
 deterministic across two runs (grade-local, byte-identical
 result_sha256).
 
