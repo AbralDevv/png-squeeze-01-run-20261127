@@ -2823,6 +2823,38 @@ function localSearchRefine(all5, height, rowBytes, raw, filters, segH, strat) {
   return changes;
 }
 
+// P5 (L8): Identical-row Up (2) override for non-constant rows (dist=1 zero-runs instead of dist=rowBytes)
+function applyIdenticalRowUpOverride(all5, samples, width, height, bpp, rowBytes, raw, outRaw, requireNonConst) {
+  const stride = width * bpp;
+  let changed = false;
+  for (let y = 1; y < height; y++) {
+    const off = y * rowBytes;
+    if (raw[off] === 2) continue;
+    const o = y * stride, p = o - stride;
+    let eq = true;
+    for (let i = 0; i < stride; i++) {
+      if (samples[o + i] !== samples[p + i]) { eq = false; break; }
+    }
+    if (!eq) continue;
+    if (requireNonConst) {
+      let trans = 0;
+      for (let i = bpp; i < stride; i++) {
+        if (samples[o + i] !== samples[o + i - bpp]) { trans = 1; break; }
+      }
+      if (trans === 0) continue;
+    } else if (raw[off] === 0) {
+      let anyNonZero = false;
+      for (let i = 0; i < stride; i++) {
+        if (samples[o + i] !== 0) { anyNonZero = true; break; }
+      }
+      if (!anyNonZero) continue;
+    }
+    if (!changed) { outRaw.set(raw); changed = true; }
+    outRaw.set(all5[2].subarray(off, off + rowBytes), off);
+  }
+  return changed ? outRaw : null;
+}
+
 // Neon #2: 1-row boundary override at sharp horizontal edges without breaking filter bands
 function apply1RowBoundaryOverride(all5, height, rowBytes, raw, outRaw) {
   let changed = false;
@@ -2980,6 +3012,13 @@ function screenImage(rgba, width, height) {
         if (!form.greyPal) {
           buildPairs(all5, height, rowBytes, rawA);
           consider(form, extractFilters(rawA, height, rowBytes), oh, deflateSync(rawA, { level: 5, memLevel: 8 }).length + oh);
+        }
+      }
+      if (topCands.length > 0 && topCands[0].form === form) {
+        assembleFromAll5(all5, topCands[0].filters, height, rowBytes, rawA);
+        const upOv = applyIdenticalRowUpOverride(all5, form.samples, width, height, 1, rowBytes, rawA, rawB, true);
+        if (upOv !== null) {
+          consider(form, extractFilters(upOv, height, rowBytes), oh, deflateSync(upOv, { level: 5, memLevel: 8 }).length + oh);
         }
       }
       continue;
