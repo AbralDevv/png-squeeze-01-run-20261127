@@ -2374,8 +2374,212 @@ function buildForms(rgba, width, height) {
     else if (ct === 4) for (let i = 0, s = 0, d = 0; i < n; i++, s += 2, d += 4) { samples[s] = rgba[d]; samples[s + 1] = rgba[d + 3]; }
     else for (let i = 0, s = 0, d = 0; i < n; i++, s += 3, d += 4) { samples[s] = rgba[d]; samples[s + 1] = rgba[d + 1]; samples[s + 2] = rgba[d + 2]; }
   }
+  if (grey && opaque && ct === 0 && colours !== null && colours.length >= 40 && colours.length <= 250 && height >= 32) {
+    const smForm = buildGreySmoothCCForm(samples, width, height, colours);
+    if (smForm !== null) forms.push(smForm);
+  }
   forms.push({ colourType: ct, bpp, samples, plte: null, trns, isPalette: false, tryAdaptive: true });
   return forms;
+}
+
+// V4-B: Automatic Monotonic Shadow-Ramp + Smooth-CC for greyscale images with anti-aliased UI/text over gradients
+function buildGreySmoothCCForm(g, width, height, colours) {
+  const n = width * height;
+  const hist = new Int32Array(256);
+  for (let i = 0; i < n; i++) hist[g[i]]++;
+  const uniq = [];
+  for (let v = 0; v < 256; v++) if (hist[v] > 0) uniq.push(v);
+  const U = uniq.length;
+  const freeSlots = 256 - U;
+  if (freeSlots < 5) return null;
+
+  const baseIdx = new Int32Array(256).fill(-1);
+  for (let i = 0; i < U; i++) baseIdx[uniq[i]] = i;
+
+  const adj = new Int32Array(256 * 256);
+  for (let y = 0; y < height; y++) {
+    const ro = y * width;
+    for (let x = 0; x < width; x++) {
+      const c = g[ro + x];
+      const bc = baseIdx[c];
+      if (x > 0) {
+        const p = g[ro + x - 1];
+        if (p !== c) {
+          const d = bc - baseIdx[p];
+          if (d >= 12 || d <= -12) { adj[(c << 8) | p]++; adj[(p << 8) | c]++; }
+        }
+      }
+      if (y > 0) {
+        const p = g[ro - width + x];
+        if (p !== c) {
+          const d = bc - baseIdx[p];
+          if (d >= 12 || d <= -12) { adj[(c << 8) | p]++; adj[(p << 8) | c]++; }
+        }
+      }
+    }
+  }
+
+  let maxW = 0, bestA = -1, bestB = -1;
+  for (let i = 0; i < U; i++) {
+    const u = uniq[i];
+    const rowU = u << 8;
+    for (let j = i + 1; j < U; j++) {
+      const v = uniq[j];
+      const w = adj[rowU | v];
+      if (w > maxW) { maxW = w; bestA = u; bestB = v; }
+    }
+  }
+  if (maxW < n * 0.005 || bestA < 0) return null;
+
+  const S = [bestA, bestB];
+  const inS = new Uint8Array(256);
+  inS[bestA] = 1;
+  inS[bestB] = 1;
+  const maxRamp = Math.min(8, freeSlots);
+  const minEdge = maxW * 0.05;
+
+  while (S.length < maxRamp) {
+    let bestM = -1, bestScore = 0;
+    for (let i = 0; i < U; i++) {
+      const m = uniq[i];
+      if (inS[m]) continue;
+      const bm = baseIdx[m];
+      let tooClose = false;
+      for (let k = 0; k < S.length; k++) {
+        const d = bm - baseIdx[S[k]];
+        if (d > -4 && d < 4) { tooClose = true; break; }
+      }
+      if (tooClose) continue;
+      let conn = 0, sumW = 0;
+      const rowM = m << 8;
+      for (let k = 0; k < S.length; k++) {
+        const w = adj[rowM | S[k]];
+        if (w >= minEdge) conn++;
+        sumW += w;
+      }
+      if (conn >= 2 && sumW > bestScore) { bestScore = sumW; bestM = m; }
+    }
+    if (bestM < 0) break;
+    S.push(bestM);
+    inS[bestM] = 1;
+  }
+  if (S.length < 3) return null;
+  S.sort((a, b) => a - b);
+
+  const P = U + S.length;
+  const pal = new Uint8Array(P);
+  for (let i = 0; i < U; i++) pal[i] = uniq[i];
+  const shSlot = new Int32Array(256).fill(-1);
+  for (let k = 0; k < S.length; k++) {
+    pal[U + k] = S[k];
+    shSlot[S[k]] = U + k;
+  }
+
+  // Smooth-CC: 4-connected components of multi-slot grey values
+  const ccId = new Int32Array(n).fill(-1);
+  const ccGrey = [];
+  const ccStart = [];
+  const ccEnd = [];
+  const flatPix = new Int32Array(n);
+  const queue = new Int32Array(n);
+  let flatPos = 0;
+
+  for (let i = 0; i < n; i++) {
+    const v = g[i];
+    if (!inS[v] || ccId[i] !== -1) continue;
+    const cid = ccGrey.length;
+    ccGrey.push(v);
+    ccStart.push(flatPos);
+    let qh = 0, qt = 0;
+    queue[qt++] = i;
+    ccId[i] = cid;
+    while (qh < qt) {
+      const p = queue[qh++];
+      flatPix[flatPos++] = p;
+      const x = p % width;
+      const y = (p - x) / width;
+      if (x > 0 && ccId[p - 1] === -1 && g[p - 1] === v) { ccId[p - 1] = cid; queue[qt++] = p - 1; }
+      if (x + 1 < width && ccId[p + 1] === -1 && g[p + 1] === v) { ccId[p + 1] = cid; queue[qt++] = p + 1; }
+      if (y > 0 && ccId[p - width] === -1 && g[p - width] === v) { ccId[p - width] = cid; queue[qt++] = p - width; }
+      if (y + 1 < height && ccId[p + width] === -1 && g[p + width] === v) { ccId[p + width] = cid; queue[qt++] = p + width; }
+    }
+    ccEnd.push(flatPos);
+  }
+
+  const edgeCost = (a, b) => {
+    const d = a > b ? a - b : b - a;
+    if (d === 0) return 0;
+    if (d <= 2) return d * 1.2;
+    if (d <= 5) return 2.4 + (d - 2) * 0.9;
+    return 5.1 + Math.log2(d);
+  };
+
+  const idx = new Uint8Array(n);
+  for (let i = 0; i < n; i++) idx[i] = inS[g[i]] ? shSlot[g[i]] : baseIdx[g[i]];
+
+  const numCC = ccGrey.length;
+  for (let pass = 0; pass < 6; pass++) {
+    let changed = 0;
+    for (let cid = 0; cid < numCC; cid++) {
+      const v = ccGrey[cid];
+      const s0 = baseIdx[v], s1 = shSlot[v];
+      const st = ccStart[cid], en = ccEnd[cid];
+      const curS = idx[flatPix[st]];
+      let c0 = 0, c1 = 0;
+      for (let j = st; j < en; j++) {
+        const p = flatPix[j];
+        const x = p % width;
+        const y = (p - x) / width;
+        if (y > 0 && ccId[p - width] !== cid) { const nb = idx[p - width]; c0 += 2.0 * edgeCost(s0, nb); c1 += 2.0 * edgeCost(s1, nb); }
+        if (y + 1 < height && ccId[p + width] !== cid) { const nb = idx[p + width]; c0 += 2.0 * edgeCost(s0, nb); c1 += 2.0 * edgeCost(s1, nb); }
+        if (x > 0 && ccId[p - 1] !== cid) { const nb = idx[p - 1]; c0 += edgeCost(s0, nb); c1 += edgeCost(s1, nb); }
+        if (x + 1 < width && ccId[p + 1] !== cid) { const nb = idx[p + 1]; c0 += edgeCost(s0, nb); c1 += edgeCost(s1, nb); }
+      }
+      const bestS = c1 < c0 ? s1 : s0;
+      if (bestS !== curS) {
+        changed++;
+        for (let j = st; j < en; j++) idx[flatPix[j]] = bestS;
+      }
+    }
+    if (changed === 0) break;
+  }
+
+  // Fast pre-gate: compare f2 zlib-3 of Smooth-CC vs min(f0, f2) zlib-3 of raw greyscale
+  const rb = width + 1;
+  const total = height * rb;
+  ensureScratchRaw(total);
+  const tmpA = _scrRawA.subarray(0, total);
+  const tmpB = _scrRawB.subarray(0, total);
+  for (let y = 0; y < height; y++) {
+    const off = y * rb, ro = y * width, po = ro - width;
+    tmpA[off] = 2; tmpB[off] = 2;
+    if (y === 0) {
+      tmpA.set(idx.subarray(ro, ro + width), off + 1);
+      tmpB.set(g.subarray(ro, ro + width), off + 1);
+    } else {
+      for (let x = 0; x < width; x++) {
+        tmpA[off + 1 + x] = (idx[ro + x] - idx[po + x]) & 255;
+        tmpB[off + 1 + x] = (g[ro + x] - g[po + x]) & 255;
+      }
+    }
+  }
+  const zIdxF2 = deflateSync(tmpA, { level: 3, memLevel: 8 }).length;
+  const zRawF2 = deflateSync(tmpB, { level: 3, memLevel: 8 }).length;
+  for (let y = 0; y < height; y++) {
+    const off = y * rb, ro = y * width;
+    tmpB[off] = 0;
+    tmpB.set(g.subarray(ro, ro + width), off + 1);
+  }
+  const zRawF0 = deflateSync(tmpB, { level: 3, memLevel: 8 }).length;
+  const plteOH = 12 + P * 3;
+  if (zIdxF2 + plteOH + 400 >= (zRawF0 < zRawF2 ? zRawF0 : zRawF2)) return null;
+
+  const plte = new Uint8Array(P * 3);
+  for (let i = 0; i < P; i++) {
+    const v = pal[i];
+    plte[i * 3] = v; plte[i * 3 + 1] = v; plte[i * 3 + 2] = v;
+  }
+  return { colourType: 3, bpp: 1, samples: idx, plte, trns: null, isPalette: false, tryAdaptive: true };
 }
 
 // ============================================================================
@@ -3577,14 +3781,16 @@ function screenImage(rgba, width, height) {
     const isExtremePhoto = bestFastScore > 450000;
     const isUltraPhoto = bestFastScore > 600000;
 
-    if (!isHugePhoto && (form.bpp >= 3 || f0Probe > 60000)) {
+    const trailingFar = topCands.length > 0 && topCands[0].form !== form && topCands[0].scrBytes + 1200 < bestFastScore;
+
+    if (!isHugePhoto && !trailingFar && (form.bpp >= 3 || f0Probe > 60000)) {
       buildBigEntFast(all5, height, rowBytes, form.bpp, rawA);
       const beScore = deflateSync(rawA, scrOpt).length + oh;
       if (beScore < bestFastScore) bestFastScore = beScore;
       consider(form, extractFilters(rawA, height, rowBytes), oh, beScore);
     }
 
-    if (form.bpp <= 2) {
+    if (form.bpp <= 2 && !trailingFar) {
       const brLv = f0Probe <= 35000 ? 3 : 4;
       const brDict = f0Probe <= 35000 ? 16384 : 32768;
       buildRowBrute(all5, height, rowBytes, brDict, brLv, ZC.Z_DEFAULT_STRATEGY, 3, rawA);
@@ -3593,7 +3799,7 @@ function screenImage(rgba, width, height) {
       consider(form, extractFilters(rawA, height, rowBytes), oh, b1Score);
     }
 
-    const stripSizes = isUltraPhoto ? []
+    const stripSizes = (isUltraPhoto || trailingFar) ? []
       : (isExtremePhoto ? [32, 64]
         : (isHugePhoto ? [24, 48]
           : (form.bpp >= 3
