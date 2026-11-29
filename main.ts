@@ -2306,7 +2306,7 @@ function buildForms(rgba, width, height) {
       if (tx === 0 && x.a !== y.a) return x.a - y.a;
       return y.count - x.count || x.key - y.key;
     });
-    forms.push({ ...buildPaletteForm(rgba, byFreq), isPalette: true, tryAdaptive: false, greyPal: grey });
+    forms.push({ ...buildPaletteForm(rgba, byFreq), isPalette: true, tryAdaptive: false, greyPal: grey, palColours: byFreq });
 
     if (!grey) {
       if (opaque && byFreq.length > 1) {
@@ -2948,6 +2948,518 @@ function extractDualSeedSplits(raw, height, rowBytes, bpp, extraSeeds = null) {
 }
 
 // ============================================================================
+// 4B. V4-A: Multi-Scanline Superstring Palettes (Color-Invariant K=4 & Paired K=2)
+// ============================================================================
+
+let _db4Cycles = null;
+function getDB4Cycles() {
+  if (_db4Cycles !== null) return _db4Cycles;
+  const res = [];
+  const used = new Uint8Array(16);
+  const seq = [0, 0, 0, 0];
+  used[0] = 1;
+  function dfs(depth, cur3) {
+    if (depth === 16) {
+      if (cur3 === 0) res.push(seq.slice(0, 16));
+      return;
+    }
+    for (let bit = 0; bit < 2; bit++) {
+      const e = (cur3 << 1) | bit;
+      if (!used[e]) {
+        used[e] = 1;
+        seq.push(bit);
+        dfs(depth + 1, e & 7);
+        seq.pop();
+        used[e] = 0;
+      }
+    }
+  }
+  dfs(1, 0);
+  _db4Cycles = res;
+  return res;
+}
+
+function buildPlteTrnsFromPal(colours, pal) {
+  const P = pal.length;
+  const plte = new Uint8Array(P * 3);
+  let trnsLen = 0;
+  for (let i = 0; i < P; i++) {
+    const c = colours[pal[i]];
+    plte[i * 3] = c.r;
+    plte[i * 3 + 1] = c.g;
+    plte[i * 3 + 2] = c.b;
+    if (c.a !== 255) trnsLen = i + 1;
+  }
+  let trns = null;
+  if (trnsLen > 0) {
+    trns = new Uint8Array(trnsLen);
+    for (let i = 0; i < trnsLen; i++) trns[i] = colours[pal[i]].a;
+  }
+  const oh = 12 + plte.length + (trns !== null ? 12 + trns.length : 0);
+  return { plte, trns, oh };
+}
+
+function buildColorInvK4Cand(pix, colours, width, height, nPairsLimit, rawOut) {
+  const numCols = colours.length;
+  const rb = width + 1;
+  const samePrev = new Uint8Array(height);
+  const rowIsConst = new Uint8Array(height);
+  for (let y = 0; y < height; y++) {
+    const o = y * width;
+    let isC = 1;
+    const c0 = pix[o];
+    for (let x = 1; x < width; x++) if (pix[o + x] !== c0) { isC = 0; break; }
+    rowIsConst[y] = isC;
+    if (y > 0) {
+      const p = o - width;
+      let eq = 1;
+      for (let x = 0; x < width; x++) if (pix[o + x] !== pix[p + x]) { eq = 0; break; }
+      samePrev[y] = eq;
+    }
+  }
+
+  const colCnt = new Int32Array(numCols);
+  for (let i = 0; i < pix.length; i++) colCnt[pix[i]]++;
+
+  const pairScore = new Map();
+  let totalHTrans = 0;
+  for (let y = 0; y < height; y++) {
+    const o = y * width;
+    for (let x = 1; x < width; x++) {
+      const a = pix[o + x - 1], b = pix[o + x];
+      if (a !== b) {
+        totalHTrans++;
+        const hb = (colCnt[a] > colCnt[b] || (colCnt[a] === colCnt[b] && a < b)) ? a : b;
+        const st = hb === a ? b : a;
+        const pk = (hb << 8) | st;
+        pairScore.set(pk, (pairScore.get(pk) || 0) + 1);
+      }
+    }
+  }
+  if (totalHTrans < 200 || pairScore.size === 0) return null;
+
+  const maxFit = Math.floor((256 - numCols - 16) / 19);
+  if (maxFit < 2) return null;
+  const limit = Math.min(maxFit, nPairsLimit);
+  const topPairs = [...pairScore.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0] - b[0])
+    .filter((x) => x[1] >= Math.max(20, totalHTrans * 0.008))
+    .slice(0, limit);
+  if (topPairs.length < 2) return null;
+
+  const pairSet = new Set(topPairs.map((x) => x[0]));
+  const satToPair = new Map();
+  for (let i = 0; i < topPairs.length; i++) {
+    const pk = topPairs[i][0];
+    const st = pk & 255;
+    if (!satToPair.has(st)) satToPair.set(st, pk);
+  }
+
+  // Group contiguous non-identical rows into chunks of size <= 4
+  const groups = [];
+  for (let y = 0; y < height; ) {
+    if (y > 0 && samePrev[y]) { groups.push({ type: 0, y }); y++; continue; }
+    const rows = [y];
+    let yy = y + 1;
+    while (rows.length < 4 && yy < height && !samePrev[yy]) { rows.push(yy); yy++; }
+    groups.push({ type: 1, rows });
+    y = yy;
+  }
+
+  // Compute 4-bit mask transition histogram to select optimal DB4 sequence for Sub
+  const maskTrans = new Int32Array(256);
+  for (let gi = 0; gi < groups.length; gi++) {
+    const g = groups[gi];
+    if (g.type !== 1 || g.rows.length < 2) continue;
+    const L = g.rows.length;
+    let prevM = 0;
+    for (let x = 0; x < width; x++) {
+      let c0 = pix[g.rows[0] * width + x], c1 = -1, ok2 = true;
+      for (let j = 1; j < L; j++) {
+        const c = pix[g.rows[j] * width + x];
+        if (c === c0) continue;
+        if (c1 === -1 || c1 === c) c1 = c;
+        else { ok2 = false; break; }
+      }
+      if (!ok2) { prevM = 0; continue; }
+      let m = 0;
+      if (c1 === -1) {
+        m = satToPair.has(c0) ? (((1 << L) - 1) << (4 - L)) : 0;
+      } else {
+        const hb = (colCnt[c0] > colCnt[c1] || (colCnt[c0] === colCnt[c1] && c0 < c1)) ? c0 : c1;
+        const st = hb === c0 ? c1 : c0;
+        if (!pairSet.has((hb << 8) | st)) { prevM = 0; continue; }
+        for (let j = 0; j < L; j++) m = (m << 1) | (pix[g.rows[j] * width + x] === hb ? 0 : 1);
+        m <<= (4 - L);
+      }
+      if (m !== prevM) maskTrans[prevM * 16 + m]++;
+      prevM = m;
+    }
+  }
+
+  const cycles = getDB4Cycles();
+  let bestSeq = null, bestH = 1e18;
+  const m2oTmp = new Int32Array(16);
+  const dCnt = new Int32Array(32);
+  const linTmp = new Uint8Array(19);
+  for (let ci = 0; ci < cycles.length; ci++) {
+    const cyc = cycles[ci];
+    for (let rot = 0; rot < 16; rot++) {
+      for (let i = 0; i < 19; i++) linTmp[i] = cyc[(rot + i) & 15];
+      for (let i = 0; i < 16; i++) {
+        m2oTmp[(linTmp[i] << 3) | (linTmp[i + 1] << 2) | (linTmp[i + 2] << 1) | linTmp[i + 3]] = i;
+      }
+      dCnt.fill(0);
+      let tot = 0;
+      for (let a = 0; a < 16; a++) {
+        const oa = m2oTmp[a];
+        const baseA = a * 16;
+        for (let b = 0; b < 16; b++) {
+          const c = maskTrans[baseA + b];
+          if (c > 0) { dCnt[(m2oTmp[b] - oa + 16) & 31] += c; tot += c; }
+        }
+      }
+      let H = 0;
+      if (tot > 0) {
+        const invT = 1 / tot;
+        for (let d = 0; d < 32; d++) if (dCnt[d] > 0) H -= dCnt[d] * Math.log2(dCnt[d] * invT);
+      }
+      if (H < bestH) { bestH = H; bestSeq = Uint8Array.from(linTmp); }
+    }
+  }
+  const m2o = new Int32Array(16);
+  for (let i = 0; i < 16; i++) {
+    m2o[(bestSeq[i] << 3) | (bestSeq[i + 1] << 2) | (bestSeq[i + 2] << 1) | bestSeq[i + 3]] = i;
+  }
+
+  const pal = [];
+  const pairBase = new Map();
+  for (let i = 0; i < topPairs.length; i++) {
+    const pk = topPairs[i][0];
+    const hb = pk >> 8, st = pk & 255;
+    pairBase.set(pk, pal.length);
+    for (let j = 0; j < 19; j++) pal.push(bestSeq[j] ? st : hb);
+  }
+  const constSlot = new Int32Array(numCols).fill(-1);
+  for (let i = 0; i < topPairs.length; i++) {
+    const pk = topPairs[i][0];
+    const hb = pk >> 8, st = pk & 255;
+    if (constSlot[hb] < 0) constSlot[hb] = pairBase.get(pk) + m2o[0];
+    if (constSlot[st] < 0) constSlot[st] = pairBase.get(pk) + m2o[15];
+  }
+  const colsByFreq = [];
+  for (let c = 0; c < numCols; c++) colsByFreq.push(c);
+  colsByFreq.sort((a, b) => colCnt[b] - colCnt[a] || a - b);
+  for (let i = 0; i < numCols; i++) {
+    const c = colsByFreq[i];
+    if (constSlot[c] < 0 && colCnt[c] > 1000 && pal.length + 4 + (numCols - i) <= 256) {
+      constSlot[c] = pal.length;
+      for (let j = 0; j < 4; j++) pal.push(c);
+    }
+  }
+  const colSlot = new Int32Array(numCols).fill(-1);
+  for (let i = 0; i < pal.length; i++) if (colSlot[pal[i]] < 0) colSlot[pal[i]] = i;
+  for (let c = 0; c < numCols; c++) {
+    if (colSlot[c] < 0) {
+      if (pal.length >= 256) return null;
+      colSlot[c] = pal.length;
+      pal.push(c);
+    }
+  }
+
+  const idx = new Uint8Array(width * height);
+  const colPair = new Int32Array(width);
+  const colMask = new Int32Array(width);
+  const hubLast = new Int32Array(numCols);
+  let packedCount = 0;
+  let prevWasPacked = false;
+
+  for (let gi = 0; gi < groups.length; gi++) {
+    const g = groups[gi];
+    if (g.type === 0) {
+      const yy = g.y;
+      if (!rowIsConst[yy] || prevWasPacked) {
+        rawOut[yy * rb] = 2;
+        rawOut.fill(0, yy * rb + 1, (yy + 1) * rb);
+        idx.set(idx.subarray((yy - 1) * width, yy * width), yy * width);
+      } else {
+        rawOut[yy * rb] = 0;
+        const s = colSlot[pix[yy * width]];
+        idx.fill(s, yy * width, (yy + 1) * width);
+        rawOut.fill(s, yy * rb + 1, (yy + 1) * rb);
+      }
+      continue;
+    }
+    const L = g.rows.length;
+    const y0 = g.rows[0];
+    if (L === 1) {
+      rawOut[y0 * rb] = 0;
+      const ro = y0 * width, wo = y0 * rb + 1;
+      for (let x = 0; x < width; x++) { const s = colSlot[pix[ro + x]]; idx[ro + x] = s; rawOut[wo + x] = s; }
+      prevWasPacked = false;
+      continue;
+    }
+    colPair.fill(-1);
+    colMask.fill(-1);
+    let nonConst = 0, covered = 0;
+    for (let x = 0; x < width; x++) {
+      const c0 = pix[y0 * width + x];
+      let c1 = -1, ok2 = true;
+      for (let j = 1; j < L; j++) {
+        const c = pix[g.rows[j] * width + x];
+        if (c === c0) continue;
+        if (c1 === -1 || c1 === c) c1 = c;
+        else { ok2 = false; break; }
+      }
+      if (c1 === -1) {
+        const spk = satToPair.get(c0);
+        if (spk !== undefined) { colPair[x] = spk; colMask[x] = ((1 << L) - 1) << (4 - L); }
+      } else {
+        nonConst++;
+        if (ok2) {
+          let pk = (c0 << 8) | c1, hb = c0;
+          if (!pairBase.has(pk)) { pk = (c1 << 8) | c0; hb = c1; }
+          if (pairBase.has(pk)) {
+            let m = 0;
+            for (let j = 0; j < L; j++) m = (m << 1) | (pix[g.rows[j] * width + x] === hb ? 0 : 1);
+            m <<= (4 - L);
+            colPair[x] = pk; colMask[x] = m; covered++;
+          }
+        }
+      }
+    }
+    if (nonConst === 0 || covered < nonConst * 0.65) {
+      for (let j = 0; j < L; j++) {
+        const yy = g.rows[j];
+        rawOut[yy * rb] = 0;
+        const ro = yy * width, wo = yy * rb + 1;
+        for (let x = 0; x < width; x++) { const s = colSlot[pix[ro + x]]; idx[ro + x] = s; rawOut[wo + x] = s; }
+      }
+      prevWasPacked = false;
+      continue;
+    }
+    packedCount += L;
+    prevWasPacked = true;
+    hubLast.fill(-1);
+    for (let x = 0; x < width; x++) {
+      if (colPair[x] >= 0 && hubLast[colPair[x] >> 8] < 0) hubLast[colPair[x] >> 8] = colPair[x];
+    }
+    for (let x = 0; x < width; x++) {
+      if (colPair[x] >= 0) {
+        hubLast[colPair[x] >> 8] = colPair[x];
+      } else {
+        const c0 = pix[y0 * width + x];
+        let allS = true;
+        for (let j = 1; j < L; j++) if (pix[g.rows[j] * width + x] !== c0) { allS = false; break; }
+        if (allS && hubLast[c0] >= 0) { colPair[x] = hubLast[c0]; colMask[x] = 0; }
+      }
+    }
+    rawOut[y0 * rb] = 1;
+    for (let j = 1; j < L; j++) rawOut[g.rows[j] * rb] = 2;
+    for (let x = 0; x < width; x++) {
+      let p = -1;
+      if (colPair[x] >= 0) {
+        p = pairBase.get(colPair[x]) + m2o[colMask[x]];
+      } else {
+        const c0 = pix[y0 * width + x];
+        let allS = true;
+        for (let j = 1; j < L; j++) if (pix[g.rows[j] * width + x] !== c0) { allS = false; break; }
+        if (allS && constSlot[c0] >= 0) p = constSlot[c0];
+      }
+      if (p >= 0) {
+        idx[y0 * width + x] = p;
+        for (let j = 1; j < L; j++) {
+          const yj = g.rows[j];
+          idx[yj * width + x] = p + j;
+          rawOut[yj * rb + 1 + x] = 1;
+        }
+      } else {
+        let prev = colSlot[pix[y0 * width + x]];
+        idx[y0 * width + x] = prev;
+        for (let j = 1; j < L; j++) {
+          const yj = g.rows[j];
+          const c = pix[yj * width + x];
+          const nxt = (prev + 1 < pal.length && pal[prev + 1] === c) ? prev + 1 : colSlot[c];
+          idx[yj * width + x] = nxt;
+          rawOut[yj * rb + 1 + x] = (nxt - prev) & 255;
+          prev = nxt;
+        }
+      }
+      rawOut[y0 * rb + 1 + x] = (idx[y0 * width + x] - (x > 0 ? idx[y0 * width + x - 1] : 0)) & 255;
+    }
+  }
+  if (packedCount < 16) return null;
+  const { plte, trns, oh } = buildPlteTrnsFromPal(colours, pal);
+  return { form: { colourType: 3, bpp: 1, samples: null, plte, trns, isPalette: true }, oh };
+}
+
+function buildPairedK2Cand(pix, colours, width, height, phase, adaptive, rawOut) {
+  const numCols = colours.length;
+  const rb = width + 1;
+  const samePrev = new Uint8Array(height);
+  const rowIsConst = new Uint8Array(height);
+  for (let y = 0; y < height; y++) {
+    const o = y * width;
+    let isC = 1;
+    const c0 = pix[o];
+    for (let x = 1; x < width; x++) if (pix[o + x] !== c0) { isC = 0; break; }
+    rowIsConst[y] = isC;
+    if (y > 0) {
+      const p = o - width;
+      let eq = 1;
+      for (let x = 0; x < width; x++) if (pix[o + x] !== pix[p + x]) { eq = 0; break; }
+      samePrev[y] = eq;
+    }
+  }
+
+  // Build pair schedule
+  const sched = [];
+  let y = 0;
+  if (!adaptive && phase === 1) { sched.push({ type: 1, y: 0 }); y = 1; }
+  while (y < height) {
+    if (adaptive && y > 0 && samePrev[y]) { sched.push({ type: 0, y }); y++; continue; }
+    if (y + 1 < height) {
+      if (samePrev[y + 1]) {
+        sched.push({ type: 1, y });
+        sched.push({ type: 0, y: y + 1 });
+        y += 2;
+        continue;
+      }
+      sched.push({ type: 2, y });
+      y += 2;
+      continue;
+    }
+    sched.push({ type: 1, y });
+    y++;
+  }
+
+  const pairCnt = new Map();
+  let numPairsSched = 0;
+  for (let si = 0; si < sched.length; si++) {
+    if (sched[si].type !== 2) continue;
+    numPairsSched++;
+    const yy = sched[si].y;
+    const o0 = yy * width, o1 = (yy + 1) * width;
+    for (let x = 0; x < width; x++) {
+      const pk = (pix[o0 + x] << 8) | pix[o1 + x];
+      pairCnt.set(pk, (pairCnt.get(pk) || 0) + 1);
+    }
+  }
+  if (numPairsSched < 8 || pairCnt.size === 0) return null;
+
+  const sortedPairs = [...pairCnt.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+  const pal = [];
+  const present = new Uint8Array(numCols);
+  let nPres = 0;
+  const addC = (c) => { pal.push(c); if (!present[c]) { present[c] = 1; nPres++; } };
+  const remSet = new Set(sortedPairs.map((x) => x[0]));
+  while (remSet.size > 0) {
+    const miss = numCols - nPres;
+    if (pal.length + miss >= 256) break;
+    const last = pal.length > 0 ? pal[pal.length - 1] : -1;
+    let picked = -1;
+    if (last >= 0) {
+      for (let i = 0; i < sortedPairs.length; i++) {
+        const pk = sortedPairs[i][0];
+        if (!remSet.has(pk) || (pk >> 8) !== last) continue;
+        const b = pk & 255;
+        if (pal.length + 1 + (miss - (present[b] ? 0 : 1)) <= 256) { picked = pk; break; }
+      }
+    }
+    if (picked !== -1) {
+      addC(picked & 255);
+      remSet.delete(picked);
+      if (pal.length >= 2) remSet.delete((pal[pal.length - 2] << 8) | pal[pal.length - 1]);
+    } else {
+      for (let i = 0; i < sortedPairs.length; i++) {
+        const pk = sortedPairs[i][0];
+        if (!remSet.has(pk)) continue;
+        const a = pk >> 8, b = pk & 255;
+        const nm = miss - (present[a] ? 0 : 1) - (present[b] || b === a ? 0 : 1);
+        if (pal.length + 2 + nm <= 256) { picked = pk; break; }
+      }
+      if (picked === -1) break;
+      addC(picked >> 8);
+      addC(picked & 255);
+      remSet.delete(picked);
+      if (pal.length >= 3) remSet.delete((pal[pal.length - 3] << 8) | pal[pal.length - 2]);
+    }
+  }
+  for (let c = 0; c < numCols; c++) {
+    if (!present[c]) {
+      if (pal.length >= 256) return null;
+      addC(c);
+    }
+  }
+
+  const pairIdx = new Int32Array(65536).fill(-1);
+  const lim = pal.length === 256 ? 256 : pal.length - 1;
+  for (let i = 0; i < lim; i++) {
+    const pk = (pal[i] << 8) | pal[(i + 1) & 255];
+    if (pairIdx[pk] < 0) pairIdx[pk] = i;
+  }
+  const colSlot = new Int32Array(numCols).fill(-1);
+  for (let i = 0; i < pal.length; i++) if (colSlot[pal[i]] < 0) colSlot[pal[i]] = i;
+
+  const idx = new Uint8Array(width * height);
+  let prevWasF0Const = false;
+  for (let si = 0; si < sched.length; si++) {
+    const s = sched[si];
+    if (s.type === 0) {
+      const yy = s.y;
+      if (!rowIsConst[yy] || !prevWasF0Const) {
+        rawOut[yy * rb] = 2;
+        rawOut.fill(0, yy * rb + 1, (yy + 1) * rb);
+        idx.set(idx.subarray((yy - 1) * width, yy * width), yy * width);
+        prevWasF0Const = false;
+      } else {
+        rawOut[yy * rb] = 0;
+        const sl = colSlot[pix[yy * width]];
+        idx.fill(sl, yy * width, (yy + 1) * width);
+        rawOut.fill(sl, yy * rb + 1, (yy + 1) * rb);
+        prevWasF0Const = true;
+      }
+    } else if (s.type === 1) {
+      const yy = s.y, ro = yy * width, wo = yy * rb + 1;
+      rawOut[yy * rb] = 0;
+      for (let x = 0; x < width; x++) { const sl = colSlot[pix[ro + x]]; idx[ro + x] = sl; rawOut[wo + x] = sl; }
+      prevWasF0Const = rowIsConst[yy] === 1;
+    } else {
+      const yy = s.y, o0 = yy * width, o1 = (yy + 1) * width;
+      let cov = 0;
+      for (let x = 0; x < width; x++) if (pairIdx[(pix[o0 + x] << 8) | pix[o1 + x]] >= 0) cov++;
+      if (cov < width * 0.90) {
+        for (let j = 0; j < 2; j++) {
+          const r = yy + j, ro = r * width, wo = r * rb + 1;
+          rawOut[r * rb] = 0;
+          for (let x = 0; x < width; x++) { const sl = colSlot[pix[ro + x]]; idx[ro + x] = sl; rawOut[wo + x] = sl; }
+        }
+        prevWasF0Const = rowIsConst[yy + 1] === 1;
+      } else {
+        rawOut[yy * rb] = 0;
+        rawOut[(yy + 1) * rb] = 2;
+        const w0 = yy * rb + 1, w1 = (yy + 1) * rb + 1;
+        for (let x = 0; x < width; x++) {
+          const pk = (pix[o0 + x] << 8) | pix[o1 + x];
+          const pi = pairIdx[pk];
+          if (pi >= 0) {
+            idx[o0 + x] = pi; rawOut[w0 + x] = pi;
+            idx[o1 + x] = (pi + 1) & 255; rawOut[w1 + x] = 1;
+          } else {
+            const s0 = colSlot[pix[o0 + x]], s1 = colSlot[pix[o1 + x]];
+            idx[o0 + x] = s0; rawOut[w0 + x] = s0;
+            idx[o1 + x] = s1; rawOut[w1 + x] = (s1 - s0) & 255;
+          }
+        }
+        prevWasF0Const = false;
+      }
+    }
+  }
+  const { plte, trns, oh } = buildPlteTrnsFromPal(colours, pal);
+  return { form: { colourType: 3, bpp: 1, samples: null, plte, trns, isPalette: true }, oh };
+}
+
+// ============================================================================
 // 5. Image Compression Orchestrator (Fast Screening + Deterministic Budget)
 // ============================================================================
 
@@ -2968,18 +3480,21 @@ function screenImage(rgba, width, height) {
     return true;
   }
 
-  function consider(form, filters, oh, scrBytes) {
-    for (let i = 0; i < topCands.length; i++) {
-      if (topCands[i].form === form && sameFilterArr(topCands[i].filters, filters)) {
-        if (scrBytes < topCands[i].scrBytes) {
-          topCands[i] = { form, filters, oh, scrBytes };
-          topCands.sort((a, b) => a.scrBytes - b.scrBytes);
+  function consider(form, filters, oh, scrBytes, prebuiltRaw = null) {
+    if (prebuiltRaw === null) {
+      for (let i = 0; i < topCands.length; i++) {
+        if (topCands[i].prebuiltRaw === null && topCands[i].form === form && sameFilterArr(topCands[i].filters, filters)) {
+          if (scrBytes < topCands[i].scrBytes) {
+            topCands[i] = { form, filters, oh, scrBytes, prebuiltRaw: null };
+            topCands.sort((a, b) => a.scrBytes - b.scrBytes);
+          }
+          return;
         }
-        return;
       }
     }
     if (topCands.length < 4 || scrBytes < topCands[topCands.length - 1].scrBytes) {
-      topCands.push({ form, filters, oh, scrBytes });
+      const savedRaw = prebuiltRaw !== null ? new Uint8Array(prebuiltRaw) : null;
+      topCands.push({ form, filters, oh, scrBytes, prebuiltRaw: savedRaw });
       topCands.sort((a, b) => a.scrBytes - b.scrBytes);
       if (topCands.length > 4) topCands.pop();
     }
@@ -3140,15 +3655,45 @@ function screenImage(rgba, width, height) {
     }
   }
 
+  // V4-A: Multi-Scanline Superstring Palettes (Color-Invariant K=4 & Paired K=2) for flat palette images
+  if (forms.length > 0 && forms[0].isPalette && !forms[0].greyPal && forms[0].palColours &&
+      forms[0].palColours.length >= 3 && forms[0].palColours.length <= 64 && height >= 32 &&
+      topCands.length > 0 && topCands[0].scrBytes < 120000) {
+    const f0Form = forms[0];
+    const total1 = height * (width + 1);
+    ensureScratchRaw(total1);
+    const rawTmp = _scrRawA.subarray(0, total1);
+    const k4Limits = [8, 10];
+    for (let ki = 0; ki < k4Limits.length; ki++) {
+      const c4 = buildColorInvK4Cand(f0Form.samples, f0Form.palColours, width, height, k4Limits[ki], rawTmp);
+      if (c4 !== null) {
+        const sc = deflateSync(rawTmp, { level: 5, memLevel: 8 }).length + c4.oh;
+        consider(c4.form, null, c4.oh, sc, rawTmp);
+      }
+    }
+    const k2Configs = [[0, false], [1, false], [0, true]];
+    for (let ki = 0; ki < k2Configs.length; ki++) {
+      const c2 = buildPairedK2Cand(f0Form.samples, f0Form.palColours, width, height, k2Configs[ki][0], k2Configs[ki][1], rawTmp);
+      if (c2 !== null) {
+        const sc = deflateSync(rawTmp, { level: 5, memLevel: 8 }).length + c2.oh;
+        consider(c2.form, null, c2.oh, sc, rawTmp);
+      }
+    }
+  }
+
   if (bestF0Cand !== null && bestF0Cand.scrBytes <= topCands[0].scrBytes * 1.05) {
     let hasF0 = false;
     for (let i = 0; i < topCands.length; i++) {
-      if (topCands[i].form === bestF0Cand.form && sameFilterArr(topCands[i].filters, bestF0Cand.filters)) hasF0 = true;
+      if (topCands[i].prebuiltRaw === null && topCands[i].form === bestF0Cand.form && sameFilterArr(topCands[i].filters, bestF0Cand.filters)) hasF0 = true;
     }
-    if (!hasF0) topCands.push(bestF0Cand);
+    if (!hasF0) topCands.push({ ...bestF0Cand, prebuiltRaw: null });
   }
 
   function buildCandRawInto(cand, out) {
+    if (cand.prebuiltRaw !== null) {
+      out.set(cand.prebuiltRaw);
+      return out;
+    }
     const rb = width * cand.form.bpp + 1;
     if (cand.form === lastForm && lastAll5 !== null) {
       return assembleFromAll5(lastAll5, cand.filters, height, rb, out);
